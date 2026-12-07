@@ -7,6 +7,7 @@
 アプリケーションのメイン処理は ``src/main.py`` に、
 実行制御はプロジェクトルートの ``run.py`` に配置する。
 """
+
 import base64
 import csv
 import json
@@ -63,10 +64,10 @@ def loadImage(image_path: str | Path) -> npt.NDArray[Any]:
         raise ValueError(f"対応していない画像形式です: {suffix}")
     if image is None:
         raise ValueError(f"failed to load the image: {image_path}")
-    
+
     # NaNを光度0に置き換える
     image = np.nan_to_num(image, nan=0.0)
-    
+
     return np.asarray(image)
 
 
@@ -87,10 +88,7 @@ def _metadata_to_json(value: object, max_items: int = 256) -> JSONValue:
         if value.ndim == 0:
             return _metadata_to_json(value.item(), max_items=max_items)
         flat = value.reshape(-1)
-        preview = [
-            _metadata_to_json(item, max_items=max_items)
-            for item in flat[:max_items]
-        ]
+        preview = [_metadata_to_json(item, max_items=max_items) for item in flat[:max_items]]
         if flat.size > max_items:
             return {
                 "shape": list(value.shape),
@@ -112,14 +110,10 @@ def _metadata_to_json(value: object, max_items: int = 256) -> JSONValue:
         return str(value)
     if isinstance(value, dict):
         return {
-            str(key): _metadata_to_json(item, max_items=max_items)
-            for key, item in value.items()
+            str(key): _metadata_to_json(item, max_items=max_items) for key, item in value.items()
         }
     if isinstance(value, (list, tuple)):
-        converted = [
-            _metadata_to_json(item, max_items=max_items)
-            for item in value[:max_items]
-        ]
+        converted = [_metadata_to_json(item, max_items=max_items) for item in value[:max_items]]
         if len(value) > max_items:
             converted.append(f"... [{len(value) - max_items} more items]")
         return converted
@@ -236,8 +230,7 @@ def collect_image_metadata(
 
                 naxis = int(hdu.header.get("NAXIS", 0) or 0)
                 fits_shape = [
-                    int(hdu.header.get(f"NAXIS{axis}", 0) or 0)
-                    for axis in range(naxis, 0, -1)
+                    int(hdu.header.get(f"NAXIS{axis}", 0) or 0) for axis in range(naxis, 0, -1)
                 ]
                 hdu_metadata.append(
                     {
@@ -264,6 +257,7 @@ def collect_image_metadata(
         raise TypeError("画像メタデータのルートは辞書である必要があります。")
     return cast(dict[str, Any], converted)
 
+
 def svImage_withInfo(image: np.ndarray, info: dict | str, path: str | Path) -> None:
     """画像をメタデータ(PngInfo)とともに保存します。
 
@@ -277,7 +271,7 @@ def svImage_withInfo(image: np.ndarray, info: dict | str, path: str | Path) -> N
         文字列の場合は {"info": 文字列} として保存されます。
     path : str | Path
         保存先のファイルパス。
-    
+
     Returns
     -------
     None
@@ -295,7 +289,7 @@ def svImage_withInfo(image: np.ndarray, info: dict | str, path: str | Path) -> N
     for key, value in valid_info.items():
         # 辞書型の場合はJSON文字列に変換、それ以外は文字列に変換
         param_str = json.dumps(value, ensure_ascii=False) if isinstance(value, dict) else str(value)
-        
+
         # キーと値のペアでパラメータを追加
         metadata.add_text(key, param_str)
 
@@ -355,9 +349,7 @@ def save_sunspot_statistics_csv(
         writer = csv.writer(file)
         writer.writerow(field_names)
         for sunspot_id, spot_label in enumerate(spot_labels, start=1):
-            y_coordinates, x_coordinates = np.nonzero(
-                retained_labels == spot_label
-            )
+            y_coordinates, x_coordinates = np.nonzero(retained_labels == spot_label)
             min_x = int(x_coordinates.min())
             max_x = int(x_coordinates.max())
             min_y = int(y_coordinates.min())
@@ -542,10 +534,7 @@ def save_sunspot_bounding_box_files(
     # Larger components get first choice of nearby label positions.
     components.sort(
         key=lambda item: (
-            -(
-                (item["bbox"][2] - item["bbox"][0])
-                * (item["bbox"][3] - item["bbox"][1])
-            ),
+            -((item["bbox"][2] - item["bbox"][0]) * (item["bbox"][3] - item["bbox"][1])),
             item["label"],
         )
     )
@@ -591,27 +580,25 @@ def save_sunspot_bounding_box_files(
                     for dy in range(-ring, ring + 1)
                     if max(abs(dx), abs(dy)) == ring
                 ]
-                offsets.sort(key=lambda offset: (offset[0] ** 2 + offset[1] ** 2, offset[1], offset[0]))
+                offsets.sort(
+                    key=lambda offset: (offset[0] ** 2 + offset[1] ** 2, offset[1], offset[0])
+                )
                 for base_x, base_y in preferred_positions:
                     for dx, dy in offsets:
                         left = int(base_x + dx * step_x)
                         top = int(base_y + dy * step_y)
                         candidate = (left, top, left + label_width, top + label_height)
-                        if (
-                            left < 0
-                            or top < 0
-                            or candidate[2] > width
-                            or candidate[3] > height
-                        ):
+                        if left < 0 or top < 0 or candidate[2] > width or candidate[3] > height:
                             continue
                         if collision_avoidance and any(
                             intersects(candidate, occupied)
                             for occupied in occupied_label_rectangles
                         ):
                             continue
-                        if avoid_bounding_boxes and collision_avoidance and any(
-                            intersects(candidate, box)
-                            for box in bounding_rectangles
+                        if (
+                            avoid_bounding_boxes
+                            and collision_avoidance
+                            and any(intersects(candidate, box) for box in bounding_rectangles)
                         ):
                             continue
                         return candidate
@@ -789,6 +776,7 @@ def save_sunspot_bounding_box_files(
         saved_files.append(str(output_path))
 
     if save_svg:
+
         def rgb_hex(color: tuple[int, int, int]) -> str:
             return "#{:02X}{:02X}{:02X}".format(*color)
 
@@ -810,9 +798,7 @@ def save_sunspot_bounding_box_files(
                 f'href="data:image/png;base64,{background_data}" '
                 'preserveAspectRatio="none"/>'
             )
-        svg_parts.append(
-            '<g fill="none" stroke-linecap="square" stroke-linejoin="round">'
-        )
+        svg_parts.append('<g fill="none" stroke-linecap="square" stroke-linejoin="round">')
         for component in components:
             x1, y1, x2, y2 = component["bbox_inclusive"]
             svg_parts.append(
@@ -844,7 +830,7 @@ def save_sunspot_bounding_box_files(
                 f'fill="{rgb_hex(label_rgb)}" stroke="{rgb_hex(outline_rgb)}" '
                 f'stroke-width="{max(1, label_outline_thickness)}" '
                 f'stroke-linejoin="round" paint-order="stroke fill">'
-                f'{xml_escape(component["text"])}</text>'
+                f"{xml_escape(component['text'])}</text>"
             )
         svg_parts.append("</svg>")
         svg_path = output_path.with_suffix(".svg")
@@ -897,9 +883,7 @@ def save_sunspot_exclusion_csv(
                 "centroid_distance_px": float(candidate["centroid_distance_px"]),
             }
 
-    mask_and_radial_labels = sorted(
-        set(mask_exclusions_by_label) | set(radial_exclusions_by_label)
-    )
+    mask_and_radial_labels = sorted(set(mask_exclusions_by_label) | set(radial_exclusions_by_label))
 
     csv_path = Path(output_path)
     csv_path.parent.mkdir(parents=True, exist_ok=True)
@@ -975,18 +959,14 @@ def save_sunspot_exclusion_csv(
                     "min_area_threshold_px": (
                         min_area_threshold if min_area_threshold is not None else ""
                     ),
-                    "excluded_by_mask_ids": ";".join(
-                        str(mask_id) for mask_id in mask_ids
-                    ),
+                    "excluded_by_mask_ids": ";".join(str(mask_id) for mask_id in mask_ids),
                     "excluded_by_mask_regions": (
                         json.dumps(excluded_by_masks, ensure_ascii=False)
                         if excluded_by_masks
                         else ""
                     ),
                     "radial_distance_px": (
-                        round(radial_info["centroid_distance_px"], 6)
-                        if has_radial_factor
-                        else ""
+                        round(radial_info["centroid_distance_px"], 6) if has_radial_factor else ""
                     ),
                     "radial_limit_px": (
                         round(float(radial_mask_details["threshold_radius_px"]), 6)
@@ -1028,9 +1008,7 @@ def save_sunspot_exclusion_csv(
             radial_by_label=radial_exclusions_by_label,
         )
 
-    for source_labels, excluded_labels, stage, min_area_threshold in (
-        min_area_exclusions or []
-    ):
+    for source_labels, excluded_labels, stage, min_area_threshold in min_area_exclusions or []:
         append_exclusions(
             source_labels,
             excluded_labels,
@@ -1049,9 +1027,7 @@ def save_sunspot_exclusion_csv(
     radial_excluded_count = len(radial_exclusions_by_label)
     min_area_excluded_count = sum(
         len(excluded_labels)
-        for _source_labels, excluded_labels, _stage, _min_area in (
-            min_area_exclusions or []
-        )
+        for _source_labels, excluded_labels, _stage, _min_area in (min_area_exclusions or [])
     )
     LOGGER.info(
         "黒点除外一覧 CSV を保存しました: %s (合計: %d、mask: %d、Rmask: %d、minArea: %d)",
@@ -1074,6 +1050,7 @@ def save_sunspot_exclusion_csv(
             radial_info["centroid_distance_px"],
         )
     return len(rows)
+
 
 def closingCircle(image: np.ndarray, kernel: np.ndarray | int) -> np.ndarray:
     """
@@ -1174,11 +1151,7 @@ def save_processing_summary(
     )
 
     # Paths を除外した設定値を表示する
-    display_config = {
-        key: value
-        for key, value in config.items()
-        if key != "Paths"
-    }
+    display_config = {key: value for key, value in config.items() if key != "Paths"}
 
     ax_info.text(
         0.48,

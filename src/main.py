@@ -35,13 +35,13 @@ from src.package import (
 from src.package import config as configMOD
 from src.package import limb_darking_resolution as ldr
 from src.package.pixel_scale import resolve_pixel_parameters
-from src.package.run_logger import RunLogger
-from src.package.solar_coordinates import SolarTransform
-from src.package.version_info import get_application_version
 from src.package.qt_preview import (
     build_invalid_sunspot_mask,
     show_final_preview,
 )
+from src.package.run_logger import RunLogger
+from src.package.solar_coordinates import SolarTransform
+from src.package.version_info import get_application_version
 
 LOGGER = logging.getLogger("sunspot.main")
 
@@ -167,16 +167,15 @@ def _resolve_bounding_box_background(
     return background_image
 
 
-def process_image(
+def _process_image_full(
     config: dict,
     run_logger: RunLogger | None = None,
     *,
     output_dir: str | Path | None = None,
+    save_statistics_csv: bool = True,
     solar_geometry_override: tuple[tuple[float, float], float] | None = None,
     mask_polygons: list[np.ndarray] | None = None,
-    mask_preview_images: list[
-        tuple[str, np.ndarray | None, SolarTransform | None]
-    ] | None = None,
+    mask_preview_images: list[tuple[str, np.ndarray | None, SolarTransform | None]] | None = None,
     mask_editor_transform: SolarTransform | None = None,
     mask_editor_index: int = 0,
     export_comparison_stages: bool = False,
@@ -265,24 +264,29 @@ def process_image(
                 pformat(effective_pixel_parameters, sort_dicts=False),
             )
             image: ndarray[_AnyShape, dtype[Any]] = ldr.polynomialFit(
-                image=image,
-                solar_geometry=solar_geometry,
-                **darkingConfig["polynomialFit"]
+                image=image, solar_geometry=solar_geometry, **darkingConfig["polynomialFit"]
             )
-            
-            imgName = f"polynomialFit_alpha{darkingConfig["polynomialFit"]["alpha"]}_boost{darkingConfig["polynomialFit"]["brightness_boost"]}.png"
+
+            imgName = f"polynomialFit_alpha{darkingConfig['polynomialFit']['alpha']}_boost{darkingConfig['polynomialFit']['brightness_boost']}.png"
 
         # elif darkingMethod == "~~~~":
         # ...
-        
+
         else:
             raise ValueError(f"Unknown limb darking resolution method: {darkingMethod}")
-        
 
     except Exception as e:
         raise RuntimeError(f"[Fatal]: 周縁減光補正に失敗しました。:{e}") from e
 
-    utils.svImage_withInfo(image,{"config": config, "moduleVersions": moduleVersions, "effectivePixelParameters": effective_pixel_parameters},svFolder / imgName, )
+    utils.svImage_withInfo(
+        image,
+        {
+            "config": config,
+            "moduleVersions": moduleVersions,
+            "effectivePixelParameters": effective_pixel_parameters,
+        },
+        svFolder / imgName,
+    )
     limb_corrected_image = image
 
     try:
@@ -297,35 +301,39 @@ def process_image(
 
             imgName = f"SobelFilter_kernel{emphasisConfig['SobelFilter']['kernelSize']}.png"
 
-            image = sobel_filter.sobel_filter(  # pyright: ignore[reportAssignmentType]
-                image=image,
-                return_derivs=False,
-                **emphasisConfig["SobelFilter"]
+            image = sobel_filter.sobel_filter(
+                image=image, return_derivs=False, **emphasisConfig["SobelFilter"]
             )
-        elif emphasisMethod == "BlackTopHat":
 
+        elif emphasisMethod == "BlackTopHat":
             imgName = f"BlackTopHat_kernel{emphasisConfig['BlackTopHat']['kernelSize']}.png"
 
             moduleVersions["Emphasis"] = black_top_hat.version
-            image = black_top_hat.black_top_hat(
-                image=image,
-                **emphasisConfig["BlackTopHat"]
-            )
-        elif emphasisMethod == "GaussianFilter":
+            image = black_top_hat.black_top_hat(image=image, **emphasisConfig["BlackTopHat"])
 
+        elif emphasisMethod == "GaussianFilter":
             imgName = f"GaussianFilter_sigma{emphasisConfig['GaussianFilter']['sigmaSize']}.png"
 
             moduleVersions["Emphasis"] = gaussian_filter.version
             image = gaussian_filter.gaussian_high_pass_filter(
                 image=image, **emphasisConfig["GaussianFilter"]
             )
+
         else:
             raise ValueError(f"Unknown emphasis method: {emphasisMethod}")
-        
+
     except Exception as e:
         raise RuntimeError(f"[Fatal]: 強調処理に失敗しました。:{e}") from e
-    
-    utils.svImage_withInfo(image,{"config": config, "moduleVersions": moduleVersions, "effectivePixelParameters": effective_pixel_parameters},svFolder / imgName, )
+
+    utils.svImage_withInfo(
+        image,
+        {
+            "config": config,
+            "moduleVersions": moduleVersions,
+            "effectivePixelParameters": effective_pixel_parameters,
+        },
+        svFolder / imgName,
+    )
 
     # マスク適用前の強調画像も従来どおり保存し、後からマスク適用版と区別できるようにする。
     emphasis_img_name = imgName
@@ -402,9 +410,7 @@ def process_image(
 
         # 比較モードでは編集ペインと同期プレビューを同じ生画像段階にそろえる。
         # 単一画像モードは従来どおり周縁減光補正後の画像を表示する。
-        mask_display_image = (
-            raw_image if mask_preview_images is not None else limb_corrected_image
-        )
+        mask_display_image = raw_image if mask_preview_images is not None else limb_corrected_image
         mask_dialog_settings = config.get("MaskDialog", {})
         if not isinstance(mask_dialog_settings, dict):
             raise ValueError("MaskDialog 設定は YAML mapping にしてください。")
@@ -476,9 +482,7 @@ def process_image(
             )
             masked_emphasized_image[polygon_coverage] = 0
 
-        masked_emphasis_path = svFolder / (
-            emphasis_img_name.removesuffix(".png") + "_masked.png"
-        )
+        masked_emphasis_path = svFolder / (emphasis_img_name.removesuffix(".png") + "_masked.png")
         utils.svImage_withInfo(
             masked_emphasized_image,
             {
@@ -567,9 +571,7 @@ def process_image(
             )
             radial_exclusions = list(radial_details["excluded_candidate_labels"])
 
-        combined_exclusions = sorted(
-            set(normal_mask_exclusions) | set(radial_exclusions)
-        )
+        combined_exclusions = sorted(set(normal_mask_exclusions) | set(radial_exclusions))
         masked_labels = sunspot_labels.copy()
         if combined_exclusions:
             masked_labels[np.isin(masked_labels, combined_exclusions)] = 0
@@ -700,16 +702,19 @@ def process_image(
                         "Rmask": len(radial_exclusions),
                         "minArea": sum(
                             len(excluded_labels)
-                            for _labels, excluded_labels, _stage, _threshold
-                            in min_area_exclusions
+                            for _labels, excluded_labels, _stage, _threshold in min_area_exclusions
                         ),
                     },
                 },
             )
     except Exception as e:
         raise RuntimeError(f"[Fatal]: 連結成分の抽出に失敗しました。:{e}") from e
-    
-    utils.svImage_withInfo(image,{"result": {"count": count}, "config": config, "moduleVersions": moduleVersions},svFolder / imgName, )
+
+    utils.svImage_withInfo(
+        image,
+        {"result": {"count": count}, "config": config, "moduleVersions": moduleVersions},
+        svFolder / imgName,
+    )
 
     binary_image = image
 
@@ -768,13 +773,254 @@ def process_image(
                     **preview_arguments,
                 }
             )
-    
 
     LOGGER.info("Processing completed: %d sunspots detected", count)
     return count
 
 
+def _process_image_lightweight(
+    config: dict[str, Any],
+    run_logger: RunLogger | None = None,
+    *,
+    output_dir: str | Path | None = None,
+    save_statistics_csv: bool = True,
+    solar_geometry_override: tuple[tuple[float, float], float] | None = None,
+    mask_polygons: list[np.ndarray] | None = None,
+    mask_preview_images: list[tuple[str, np.ndarray | None, SolarTransform | None]] | None = None,
+    mask_editor_transform: SolarTransform | None = None,
+    mask_editor_index: int = 0,
+    export_comparison_stages: bool = False,
+    final_preview_collector: list[dict[str, Any]] | None = None,
+    final_preview_label: str | None = None,
+) -> int:
+    """画像保存・プレビューを省略し、黒点数と必要な統計CSVを出力する軽量処理。"""
+    del export_comparison_stages, final_preview_collector, final_preview_label
+
+    output_root: Path | None = None
+    if save_statistics_csv:
+        output_root = (
+            Path(output_dir)
+            if output_dir is not None
+            else (
+                run_logger.session_dir
+                if run_logger is not None
+                else configMOD.resolve_path(config["Paths"]["output_folder"])
+            )
+        )
+        output_root.mkdir(parents=True, exist_ok=True)
+
+    LOGGER.info("Starting lightweight image processing...")
+    image_path = configMOD.resolve_path(config["Paths"]["input_image"])
+    image = utils.loadImage(image_path)
+    raw_image = image
+    LOGGER.info("Input image: %s", image_path)
+
+    solar_geometry = solar_geometry_override
+    resolved_config: dict[str, Any] = config
+
+    try:
+        darking_config = config["LimbDarkingResolution"]
+        darking_method = darking_config["chosen_method"]
+        LOGGER.info("Limb darkening method: %s", darking_method)
+
+        if darking_method == "polynomialFit":
+            if solar_geometry is None:
+                solar_geometry = ldr.find_solar_geometry(
+                    image,
+                    min2_config=config.get("MIN2"),
+                    image_path=image_path,
+                )
+            solar_diameter_px = 2.0 * solar_geometry[1]
+            resolved_config, _effective_pixel_parameters = resolve_pixel_parameters(
+                config, solar_diameter_px
+            )
+            image = ldr.polynomialFit(
+                image=image,
+                solar_geometry=solar_geometry,
+                **darking_config["polynomialFit"],
+            )
+        else:
+            raise ValueError(f"Unknown limb darking resolution method: {darking_method}")
+    except Exception as error:
+        raise RuntimeError(f"[Fatal]: 周縁減光補正に失敗しました。:{error}") from error
+
+    limb_corrected_image = image
+
+    try:
+        emphasis_config = resolved_config["Emphasis"]
+        emphasis_method = emphasis_config["chosen_method"]
+        LOGGER.info("Emphasis method: %s", emphasis_method)
+
+        if emphasis_method == "SobelFilter":
+            image = sobel_filter.sobel_filter(
+                image=image, return_derivs=False, **emphasis_config["SobelFilter"]
+            )
+        elif emphasis_method == "BlackTopHat":
+            image = black_top_hat.black_top_hat(image=image, **emphasis_config["BlackTopHat"])
+        elif emphasis_method == "GaussianFilter":
+            image = gaussian_filter.gaussian_high_pass_filter(
+                image=image, **emphasis_config["GaussianFilter"]
+            )
+        else:
+            raise ValueError(f"Unknown emphasis method: {emphasis_method}")
+    except Exception as error:
+        raise RuntimeError(f"[Fatal]: 強調処理に失敗しました。:{error}") from error
+
+    try:
+        extraction_config = resolved_config["Extraction"]
+        extraction_method = extraction_config["chosen_method"]
+        LOGGER.info("Extraction method: %s", extraction_method)
+
+        if extraction_method == "countComponents":
+            count, _processed_image, binary_image, _details = (
+                connection_count.countConnectedComponents(
+                    image,
+                    **extraction_config["countComponents"],
+                    return_details=True,
+                )
+            )
+        elif extraction_method == "watershed":
+            count, processed_image, binary_image, _details = (
+                connection_count.countConnectedComponents(
+                    image,
+                    **extraction_config["countComponents"],
+                    return_details=True,
+                )
+            )
+            count, _processed_image, binary_image, _watershed_details = watershed.watershedCount(
+                processed_image,
+                extraction_config["countComponents"]["min_area"],
+                extraction_config["watershed"]["min_distance"],
+                return_details=True,
+            )
+        else:
+            raise ValueError(f"Unknown extraction method: {extraction_method}")
+
+        mask_dialog_settings = config.get("MaskDialog", {})
+        if not isinstance(mask_dialog_settings, dict):
+            raise ValueError("MaskDialog 設定は YAML mapping にしてください。")
+        mask_dialog_enabled = mask_dialog_settings.get("enabled", True)
+        if not isinstance(mask_dialog_enabled, bool):
+            raise ValueError("MaskDialog.enabled は true / false で指定してください。")
+
+        mask_display_image = raw_image if mask_preview_images is not None else limb_corrected_image
+        regions = (
+            mask.selectMaskRegions(
+                mask_display_image,
+                mask_dialog_settings.get("display"),
+                enabled=mask_dialog_enabled,
+                preview_images=mask_preview_images,
+                editor_transform=mask_editor_transform,
+                preview_editor_index=mask_editor_index,
+            )
+            if mask_polygons is None
+            else []
+        )
+
+        sunspot_labels = binary_image.copy()
+        mask_settings = config.get("Mask", {})
+        boundary_policy = mask_settings.get("boundary_policy", "overlap")
+
+        if mask_polygons is None:
+            _, _, mask_details = mask.applyMask(
+                sunspot_labels,
+                regions,
+                count,
+                return_details=True,
+                boundary_policy=boundary_policy,
+            )
+        else:
+            _, _, mask_details = mask.applyPolygonMask(
+                sunspot_labels,
+                mask_polygons,
+                count,
+                return_details=True,
+                boundary_policy=boundary_policy,
+            )
+
+        radial_settings = mask_settings.get("Rmask", {})
+        radial_exclusions: list[int] = []
+        if radial_settings.get("enabled", False):
+            if solar_geometry is None:
+                raise ValueError("Rmask を使用するには MIN2 の太陽中心・半径が必要です。")
+            _, _, radial_details = mask.applyRadialMask(
+                sunspot_labels,
+                count,
+                solar_geometry[0],
+                solar_geometry[1],
+                float(radial_settings.get("radius_ratio", 0.85)),
+                boundary_policy=boundary_policy,
+                return_details=True,
+            )
+            radial_exclusions = list(radial_details["excluded_candidate_labels"])
+
+        normal_mask_exclusions = list(mask_details["excluded_candidate_labels"])
+        combined_exclusions = sorted(set(normal_mask_exclusions) | set(radial_exclusions))
+
+        if save_statistics_csv:
+            if output_root is None:
+                raise RuntimeError("統計CSVの保存先が設定されていません。")
+            statistics_path = output_root / "sunspot_statistics.csv"
+            exported_count = utils.save_sunspot_statistics_csv(
+                sunspot_labels.copy(), combined_exclusions, statistics_path
+            )
+            LOGGER.info(
+                "Saved sunspot statistics: %s (%d spots)",
+                statistics_path,
+                exported_count,
+            )
+
+        if combined_exclusions:
+            sunspot_labels[np.isin(sunspot_labels, combined_exclusions)] = 0
+        count = max(0, int(count) - len(combined_exclusions))
+
+    except Exception as error:
+        raise RuntimeError(f"[Fatal]: 連結成分の抽出に失敗しました。:{error}") from error
+
+    LOGGER.info("Lightweight processing completed: %d sunspots detected", count)
+    return count
+
+
+def process_image(
+    config: dict[str, Any],
+    run_logger: RunLogger | None = None,
+    *,
+    output_dir: str | Path | None = None,
+    save_statistics_csv: bool = True,
+    solar_geometry_override: tuple[tuple[float, float], float] | None = None,
+    mask_polygons: list[np.ndarray] | None = None,
+    mask_preview_images: list[tuple[str, np.ndarray | None, SolarTransform | None]] | None = None,
+    mask_editor_transform: SolarTransform | None = None,
+    mask_editor_index: int = 0,
+    export_comparison_stages: bool = False,
+    final_preview_collector: list[dict[str, Any]] | None = None,
+    final_preview_label: str | None = None,
+) -> int:
+    """config.yaml の Processing.mode に応じて通常版・軽量版を切り替える。"""
+    processing = config.get("Processing", {})
+    if not isinstance(processing, dict):
+        raise ValueError("Processing 設定は YAML mapping にしてください。")
+    mode = processing.get("mode", "full")
+    common_args = dict(
+        config=config,
+        run_logger=run_logger,
+        output_dir=output_dir,
+        solar_geometry_override=solar_geometry_override,
+        mask_polygons=mask_polygons,
+        mask_preview_images=mask_preview_images,
+        mask_editor_transform=mask_editor_transform,
+        mask_editor_index=mask_editor_index,
+        export_comparison_stages=export_comparison_stages,
+        final_preview_collector=final_preview_collector,
+        final_preview_label=final_preview_label,
+    )
+    if mode == "lightweight":
+        return _process_image_lightweight(**common_args, save_statistics_csv=save_statistics_csv)
+    if mode == "full":
+        return _process_image_full(**common_args)
+    raise ValueError(f"Processing.mode は 'lightweight' または 'full' を指定してください: {mode}")
+
 
 def main(config: dict, run_logger: RunLogger | None = None) -> int:
-    """Run the standard single-image workflow without comparison-specific options."""
+    """標準の単一画像処理を実行する。"""
     return process_image(config=config, run_logger=run_logger)

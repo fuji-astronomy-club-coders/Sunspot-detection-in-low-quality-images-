@@ -1,4 +1,3 @@
-
 """Count connected components in a thresholded solar image."""
 
 import logging
@@ -48,10 +47,7 @@ def countConnectedComponents(
     space_threshold: float = 1000,
     min_area: int = 5,
     return_details: bool = False,
-) -> (
-    tuple[int, np.ndarray, np.ndarray]
-    | tuple[int, np.ndarray, np.ndarray, MinAreaFilterDetails]
-):
+) -> tuple[int, np.ndarray, np.ndarray] | tuple[int, np.ndarray, np.ndarray, MinAreaFilterDetails]:
     """太陽像を二値化し、小領域を除去して黒点候補の連結成分数を返す。
 
     Parameters
@@ -73,6 +69,8 @@ def countConnectedComponents(
         連結成分数、二値画像、フィルター後ラベル画像。return_details=True の場合は
         minArea 適用前ラベル画像・除外ラベル・最小面積を含む情報も返す。
     """
+    # 1pxの小さすぎるノイズは確実に除去する
+    min_area += 1
     # 太陽像の領域を抽出
     solar_mask = image > space_threshold
 
@@ -82,11 +80,16 @@ def countConnectedComponents(
         empty_image = np.full(image.shape, 255, dtype=np.uint8)
         empty_labels = np.zeros(image.shape, dtype=np.intp)
         if return_details:
-            return 0, empty_image, empty_labels, {
-                "unfiltered_labels": empty_labels,
-                "excluded_labels": [],
-                "min_area": int(min_area),
-            }
+            return (
+                0,
+                empty_image,
+                empty_labels,
+                {
+                    "unfiltered_labels": empty_labels,
+                    "excluded_labels": [],
+                    "min_area": int(min_area),
+                },
+            )
         return 0, empty_image, empty_labels
 
     mean = np.mean(solar_pixels)
@@ -99,15 +102,13 @@ def countConnectedComponents(
     sunspot_mask = solar_mask & (image > threshold)
 
     # 連結成分をラベリング
-    labeled_image, count = ndimage.label(sunspot_mask) # pyright: ignore[reportGeneralTypeIssues]
+    labeled_image, count = ndimage.label(sunspot_mask)  # pyright: ignore[reportGeneralTypeIssues]
     labeled_image = labeled_image.astype(np.intp)
 
     # 各連結成分の面積を計算
     component_sizes = np.bincount(labeled_image.ravel())
     excluded_labels = [
-        int(label)
-        for label in np.flatnonzero(component_sizes < min_area)
-        if label > 0
+        int(label) for label in np.flatnonzero(component_sizes < min_area) if label > 0
     ]
 
     # 最小面積以上の連結成分だけ残す
@@ -137,9 +138,14 @@ def countConnectedComponents(
     )
 
     if return_details:
-        return count, binary_image, filtered_labels, {
-            "unfiltered_labels": labeled_image,
-            "excluded_labels": excluded_labels,
-            "min_area": int(min_area),
-        }
+        return (
+            count,
+            binary_image,
+            filtered_labels,
+            {
+                "unfiltered_labels": labeled_image,
+                "excluded_labels": excluded_labels,
+                "min_area": int(min_area),
+            },
+        )
     return count, binary_image, filtered_labels

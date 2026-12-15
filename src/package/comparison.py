@@ -17,13 +17,18 @@ from typing import Any
 import cv2
 import numpy as np
 import yaml
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 from scipy.optimize import linear_sum_assignment
 
 from src.main import process_image
 from src.package import limb_darking_resolution as ldr
 from src.package import utils
 from src.package.config import PROJECT_ROOT
+from src.package.qt_orientation import (
+    OrientationEntry,
+    ReferenceOverlay,
+    edit_orientations,
+)
 from src.package.qt_preview import show_comparison_final_previews
 from src.package.run_logger import RunLogger
 from src.package.solar_coordinates import Orientation, SolarGeometry, SolarTransform
@@ -43,6 +48,8 @@ COMPARISON_STAGES = {
     "emphasized": "Emphasized image",
     "binary": "Binary extraction",
 }
+MATCHED_SUMMARY_FILENAME = "comparison_summary_matched.png"
+MATCHED_SUMMARY_STAGE = "emphasized"
 COMPARISON_KEYS = {"mask_template", "samples"}
 SOURCE_KEYS = {
     "source_id",
@@ -51,6 +58,7 @@ SOURCE_KEYS = {
     "north_vector",
     "north_angle_deg",
     "flip_x",
+    "offset_normalized",
 }
 SAMPLE_KEYS = {
     "source_id",
@@ -59,7 +67,21 @@ SAMPLE_KEYS = {
     "north_vector",
     "north_angle_deg",
     "flip_x",
+    "offset_normalized",
 }
+ORIENTATION_OVERRIDES_FILENAME = "orientation_overrides.yaml"
+ORIENTATION_OVERRIDE_KEYS = {"schema_version", "coordinate_system", "date", "overrides"}
+ORIENTATION_OVERRIDE_SOURCE_KEYS = {
+    "north_vector",
+    "north_angle_deg",
+    "flip_x",
+    "offset_normalized",
+    "updated_at",
+}
+MAX_OFFSET_NORMALIZED = 1.0
+DEFAULT_ORIENTATION_PREVIEW_SIZE = 720
+MIN_ORIENTATION_PREVIEW_SIZE = 240
+MAX_ORIENTATION_PREVIEW_SIZE = 2000
 
 
 class ComparisonInputError(ValueError):
@@ -89,6 +111,9 @@ class ComparisonPlan:
     samples: tuple[PreparedSample, ...]
     mask_template_path: Path | None
     normalized_polygons: tuple[list[list[float]], ...] | None
+    base_orientations: dict[str, Orientation]
+    orientation_overrides: dict[str, Orientation]
+    orientation_overrides_path: Path
 
 
 def _load_comparison_settings(config: dict[str, Any]) -> dict[str, float]:
@@ -179,6 +204,29 @@ def _parse_north_angle(value: object) -> tuple[float, float]:
     return x, y
 
 
+def _parse_offset(value: object) -> tuple[float, float]:
+    """Validate an optional normalized translation mapping.
+
+    Values are solar-radius fractions on the common coordinate plane: +X is
+    right and +Y is north. ``None`` means "no translation" and returns zeros.
+    """
+    if value is None:
+        return (0.0, 0.0)
+    if not isinstance(value, dict) or set(value) != {"x", "y"}:
+        raise ValueError("offset_normalized は x と y を持つ辞書で指定してください。")
+    try:
+        x, y = float(value["x"]), float(value["y"])
+    except (TypeError, ValueError) as error:
+        raise ValueError("offset_normalized の x と y は数値にしてください。") from error
+    if not math.isfinite(x) or not math.isfinite(y):
+        raise ValueError("offset_normalized は有限値にしてください。")
+    if abs(x) > MAX_OFFSET_NORMALIZED or abs(y) > MAX_OFFSET_NORMALIZED:
+        raise ValueError(
+            "offset_normalized は太陽半径の -1～1 の範囲にしてください。"
+        )
+    return x, y
+
+
 def _parse_orientation(value: dict[str, Any]) -> Orientation:
     """Create an orientation from either a Cartesian vector or a 0..360° angle."""
     has_vector = "north_vector" in value
@@ -199,7 +247,170 @@ def _parse_orientation(value: dict[str, Any]) -> Orientation:
     return Orientation(
         north_vector=north_vector,
         flip_x=value["flip_x"],
+        offset=_parse_offset(value.get("offset_normalized")),
     )
+
+
+def _load_orientation_overrides(
+    path: Path,
+    registered_source_ids: set[str],
+) -> dict[str, Orientation]:
+    """Load the optional per-date orientation overrides written by the editor.
+
+    The overrides file is a separate YAML document so that ``sources.yaml``
+    (which stores the authoritative fixed orientation) is never rewritten by
+    the application. Overrides take precedence over both ``sources.yaml`` and
+    ``comparison.yaml`` for the matching source.
+    """
+    if not path.is_file():
+        return {}
+    document = _load_yaml(path)
+    if not isinstance(document, dict):
+        raise ComparisonInputError(
+            f"{path.name} のルートは YAML mapping にしてください。"
+        )
+    unknown = set(document) - ORIENTATION_OVERRIDE_KEYS
+    if unknown:
+        raise ComparisonInputError(
+            f"{path.name} に未対応のキーがあります: "
+            f"{', '.join(sorted(str(key) for key in unknown))}"
+        )
+    raw_overrides = document.get("overrides")
+    if not isinstance(raw_overrides, dict):
+        raise ComparisonInputError(
+            f"{path.name} の overrides は mapping にしてください。"
+        )
+    overrides: dict[str, Orientation] = {}
+    for source_id, row in raw_overrides.items():
+        if not isinstance(source_id, str) or source_id not in registered_source_ids:
+            raise ComparisonInputError(
+                f"{path.name} に未登録の source_id があります: {source_id}"
+            )
+        if not isinstance(row, dict):
+            raise ComparisonInputError(
+                f"{path.name} の {source_id} の値は mapping にしてください。"
+            )
+        unknown_source_keys = set(row) - ORIENTATION_OVERRIDE_SOURCE_KEYS
+        if unknown_source_keys:
+            raise ComparisonInputError(
+                f"{path.name} の {source_id} に未対応のキーがあります: "
+                f"{', '.join(sorted(str(key) for key in unknown_source_keys))}"
+            )
+        try:
+            overrides[source_id] = _parse_orientation(row)
+        except ValueError as error:
+            raise ComparisonInputError(
+                f"{path.name} の {source_id}: {error}"
+            ) from error
+    return overrides
+
+
+def _write_orientation_overrides(
+    path: Path,
+    comparison_date: str,
+    overrides: dict[str, Orientation],
+) -> None:
+    """Persist manual orientation changes as a separate YAML file.
+
+    This deliberately never touches ``sources.yaml``. When no override differs
+    from the configured orientation, any stale overrides file is removed so the
+    YAML configuration becomes authoritative again.
+    """
+    if not overrides:
+        if path.is_file():
+            path.unlink()
+        return
+    document = {
+        "schema_version": 1,
+        "coordinate_system": "solar_disk_normalized",
+        "date": comparison_date,
+        "overrides": {
+            source_id: {
+                "north_angle_deg": round(orientation.north_angle_deg, 4),
+                "flip_x": bool(orientation.flip_x),
+                "offset_normalized": {
+                    "x": round(orientation.offset_x, 6),
+                    "y": round(orientation.offset_y, 6),
+                },
+            }
+            for source_id, orientation in overrides.items()
+        },
+    }
+    path.write_text(
+        yaml.safe_dump(document, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+
+
+def _orientation_delta_deg(first: Orientation, second: Orientation) -> float:
+    """Return the smallest absolute difference between two north angles."""
+    difference = (first.north_angle_deg - second.north_angle_deg) % 360.0
+    return min(difference, 360.0 - difference)
+
+
+def _orientations_equivalent(
+    first: Orientation,
+    second: Orientation,
+    tolerance_deg: float = 1e-4,
+    tolerance_offset: float = 1e-6,
+) -> bool:
+    """Compare two orientations, treating 0° and 360° as equal."""
+    return (
+        first.flip_x == second.flip_x
+        and _orientation_delta_deg(first, second) <= tolerance_deg
+        and abs(first.offset_x - second.offset_x) <= tolerance_offset
+        and abs(first.offset_y - second.offset_y) <= tolerance_offset
+    )
+
+
+def _load_orientation_editor_settings(config: dict[str, Any]) -> dict[str, Any]:
+    """Validate ``Comparison.orientation_editor`` configuration."""
+    section = config.get("Comparison", {}) or {}
+    if not isinstance(section, dict):
+        raise ValueError("Comparison は YAML mapping にしてください。")
+    editor = section.get("orientation_editor", {}) or {}
+    if not isinstance(editor, dict):
+        raise ValueError("Comparison.orientation_editor は mapping にしてください。")
+
+    allowed = {"enabled", "reference_source_id", "preview_size"}
+    unknown = set(editor) - allowed
+    if unknown:
+        raise ValueError(
+            "Comparison.orientation_editor に未対応のキーがあります: "
+            f"{', '.join(sorted(str(key) for key in unknown))}"
+        )
+
+    enabled = editor.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise ValueError(
+            "Comparison.orientation_editor.enabled は true / false で指定してください。"
+        )
+
+    reference_source_id = editor.get("reference_source_id")
+    if reference_source_id is not None and (
+        not isinstance(reference_source_id, str) or not reference_source_id.strip()
+    ):
+        raise ValueError(
+            "Comparison.orientation_editor.reference_source_id は "
+            "空でない文字列または null にしてください。"
+        )
+
+    preview_size = editor.get("preview_size", DEFAULT_ORIENTATION_PREVIEW_SIZE)
+    if isinstance(preview_size, bool) or not isinstance(preview_size, int):
+        raise ValueError(
+            "Comparison.orientation_editor.preview_size は整数にしてください。"
+        )
+    if not MIN_ORIENTATION_PREVIEW_SIZE <= preview_size <= MAX_ORIENTATION_PREVIEW_SIZE:
+        raise ValueError(
+            "Comparison.orientation_editor.preview_size は "
+            f"{MIN_ORIENTATION_PREVIEW_SIZE}～{MAX_ORIENTATION_PREVIEW_SIZE} にしてください。"
+        )
+
+    return {
+        "enabled": enabled,
+        "reference_source_id": reference_source_id,
+        "preview_size": preview_size,
+    }
 
 
 def _load_mask_template(path: Path) -> tuple[list[list[list[float]]], dict[str, Any]]:
@@ -311,9 +522,10 @@ def prepare_comparison(date_folder: str | Path) -> ComparisonPlan:
             "north_vector" in raw_source
             or "north_angle_deg" in raw_source
             or "flip_x" in raw_source
+            or "offset_normalized" in raw_source
         ):
             raise ComparisonInputError(
-                f"{source_id}: per_sample の方向は comparison.yaml に指定してください。"
+                f"{source_id}: per_sample の方向・平行移動は comparison.yaml に指定してください。"
             )
         if policy == "fixed":
             try:
@@ -326,7 +538,17 @@ def prepare_comparison(date_folder: str | Path) -> ComparisonPlan:
                 "y": orientation.north_vector[1],
             }
             normalized_source["flip_x"] = orientation.flip_x
+            normalized_source["offset_normalized"] = {
+                "x": orientation.offset_x,
+                "y": orientation.offset_y,
+            }
         sources.append(normalized_source)
+
+    orientation_overrides_path = selected_folder / ORIENTATION_OVERRIDES_FILENAME
+    orientation_overrides = _load_orientation_overrides(
+        orientation_overrides_path,
+        source_ids,
+    )
 
     comparison_path = selected_folder / "comparison.yaml"
     if not comparison_path.is_file():
@@ -393,6 +615,7 @@ def prepare_comparison(date_folder: str | Path) -> ComparisonPlan:
     ]
     duplicate_ids = {source_id for source_id in raw_ids if raw_ids.count(source_id) > 1}
     prepared_samples: list[PreparedSample] = []
+    base_orientations: dict[str, Orientation] = {}
 
     for index, raw_sample in enumerate(raw_samples, start=1):
         if not isinstance(raw_sample, dict):
@@ -467,11 +690,32 @@ def prepare_comparison(date_folder: str | Path) -> ComparisonPlan:
                     )
                 else:
                     orientation = _parse_orientation(source)
+                    # Translation is observation-time dependent, so a date
+                    # specific value is allowed even for a fixed source.
+                    if "offset_normalized" in raw_sample:
+                        try:
+                            sample_offset = _parse_offset(
+                                raw_sample["offset_normalized"]
+                            )
+                        except ValueError as offset_error:
+                            error = str(offset_error)
+                        else:
+                            orientation = Orientation(
+                                orientation.north_vector,
+                                orientation.flip_x,
+                                sample_offset,
+                            )
             else:
                 try:
                     orientation = _parse_orientation(raw_sample)
                 except ValueError as orientation_error:
                     error = str(orientation_error)
+
+        if isinstance(source_id, str) and orientation is not None:
+            base_orientations[source_id] = orientation
+            # Manual overrides from the orientation editor take precedence
+            # over both sources.yaml (fixed) and comparison.yaml (per_sample).
+            orientation = orientation_overrides.get(source_id, orientation)
 
         prepared_samples.append(
             PreparedSample(
@@ -492,6 +736,9 @@ def prepare_comparison(date_folder: str | Path) -> ComparisonPlan:
         tuple(prepared_samples),
         mask_template_path,
         normalized_polygons,
+        base_orientations,
+        orientation_overrides,
+        orientation_overrides_path,
     )
 
 
@@ -525,6 +772,10 @@ def _write_mask_template(
             },
             "north_angle_deg": orientation.north_angle_deg,
             "flip_x": orientation.flip_x,
+            "offset_normalized": {
+                "x": orientation.offset_x,
+                "y": orientation.offset_y,
+            },
         },
         "regions": [
             {"id": index, "vertices": polygon}
@@ -874,28 +1125,7 @@ def _display_stage_image(
             np.uint8
         )
 
-    positive_x, north = transform._basis
-    center_x, center_y = transform.geometry.center
-    target_center = (output_size - 1) / 2.0
-    target_radius = output_size * 0.43
-    scale = target_radius / transform.geometry.radius
-    matrix = np.asarray(
-        [
-            [
-                scale * positive_x[0],
-                scale * positive_x[1],
-                target_center
-                - scale * (positive_x[0] * center_x + positive_x[1] * center_y),
-            ],
-            [
-                -scale * north[0],
-                -scale * north[1],
-                target_center
-                + scale * (north[0] * center_x + north[1] * center_y),
-            ],
-        ],
-        dtype=np.float64,
-    )
+    matrix = transform.common_view_matrix(output_size, radius_fraction=0.43)
     return cv2.warpAffine(
         display,
         matrix,
@@ -993,6 +1223,450 @@ def _save_comparison_stage_summaries(
     return output_names
 
 
+def _load_matched_detections(
+    session_dir: Path,
+    sources: list[dict[str, Any]],
+) -> dict[str, list[dict[str, Any]]]:
+    """Load common-coordinate centroids and assigned common IDs per source."""
+    detections_by_source: dict[str, list[dict[str, Any]]] = {}
+    for source in sources:
+        source_id = str(source["source_id"])
+        path = (
+            session_dir
+            / "common_coordinates"
+            / source_id
+            / "sunspot_statistics.csv"
+        )
+        items: list[dict[str, Any]] = []
+        if path.is_file():
+            _fields, rows = _read_csv(path)
+            for row in rows:
+                try:
+                    x = float(row["centroid_x_common"])
+                    y = float(row["centroid_y_common"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if not np.isfinite(x) or not np.isfinite(y):
+                    continue
+                common_id = str(row.get("common_sunspot_id") or "").strip()
+                items.append(
+                    {
+                        "x": x,
+                        "y": y,
+                        "common_id": common_id,
+                        "matched": bool(common_id),
+                    }
+                )
+        detections_by_source[source_id] = items
+    return detections_by_source
+
+
+def _draw_matched_detections(
+    image: Image.Image,
+    detections: list[dict[str, Any]],
+    *,
+    output_size: int,
+    radius_fraction: float,
+    font: ImageFont.ImageFont,
+) -> None:
+    """Draw matched common IDs and unmatched detections on one common-view tile."""
+    draw = ImageDraw.Draw(image)
+    center = (output_size - 1) / 2.0
+    radius = output_size * radius_fraction
+    scale = image.width / float(output_size)
+    occupied: list[tuple[float, float, float, float]] = []
+    placements: list[tuple[str, float, float, float, float]] = []
+
+    for detection in detections:
+        pixel_x = (center + radius * float(detection["x"])) * scale
+        pixel_y = (center - radius * float(detection["y"])) * scale
+        if not (0.0 <= pixel_x < image.width and 0.0 <= pixel_y < image.height):
+            continue
+        if not detection["matched"]:
+            marker_radius = 2
+            draw.ellipse(
+                (
+                    pixel_x - marker_radius,
+                    pixel_y - marker_radius,
+                    pixel_x + marker_radius,
+                    pixel_y + marker_radius,
+                ),
+                fill=(150, 150, 150),
+            )
+            continue
+
+        marker_radius = 5
+        draw.ellipse(
+            (
+                pixel_x - marker_radius,
+                pixel_y - marker_radius,
+                pixel_x + marker_radius,
+                pixel_y + marker_radius,
+            ),
+            outline=(255, 225, 0),
+            width=2,
+        )
+        occupied.append(
+            (
+                pixel_x - marker_radius - 1,
+                pixel_y - marker_radius - 1,
+                pixel_x + marker_radius + 1,
+                pixel_y + marker_radius + 1,
+            )
+        )
+        label = str(detection["common_id"])
+        text_box = draw.textbbox((0, 0), label, font=font, stroke_width=1)
+        text_width = text_box[2] - text_box[0]
+        text_height = text_box[3] - text_box[1]
+        text_x, text_y = _place_label(
+            image.width,
+            image.height,
+            pixel_x,
+            pixel_y,
+            text_width,
+            text_height,
+            occupied,
+        )
+        rect = (
+            text_x - 1,
+            text_y - 1,
+            text_x + text_width + 1,
+            text_y + text_height + 1,
+        )
+        occupied.append(rect)
+        placements.append((label, text_x, text_y, pixel_x, pixel_y))
+
+    for label, text_x, text_y, marker_x, marker_y in placements:
+        text_box = draw.textbbox((0, 0), label, font=font, stroke_width=1)
+        text_width = text_box[2] - text_box[0]
+        left = text_x
+        top = text_y
+        right = text_x + text_width
+        bottom = top + (text_box[3] - text_box[1])
+        target_x = min(max(marker_x, left), right)
+        target_y = min(max(marker_y, top), bottom)
+        distance = ((target_x - marker_x) ** 2 + (target_y - marker_y) ** 2) ** 0.5
+        if distance > 10:
+            # Draw a leader only when the label was pushed away from its marker.
+            start_x = marker_x + (target_x - marker_x) * (6.0 / distance)
+            start_y = marker_y + (target_y - marker_y) * (6.0 / distance)
+            draw.line(
+                (start_x, start_y, target_x, target_y),
+                fill=(190, 170, 30),
+                width=1,
+            )
+        draw.text(
+            (text_x - text_box[0], text_y - text_box[1]),
+            label,
+            font=font,
+            fill=(255, 235, 80),
+            stroke_width=1,
+            stroke_fill=(0, 0, 0),
+        )
+
+
+def _place_label(
+    width: int,
+    height: int,
+    marker_x: float,
+    marker_y: float,
+    text_width: int,
+    text_height: int,
+    occupied: list[tuple[float, float, float, float]],
+) -> tuple[float, float]:
+    """Find a free label position near a marker using growing rings."""
+    candidates: list[tuple[float, int, float, float]] = []
+    for ring_index, ring in enumerate((9.0, 14.0, 20.0, 28.0, 38.0, 50.0, 64.0, 80.0, 98.0)):
+        for direction in range(16):
+            angle = 2.0 * math.pi * direction / 16.0
+            center_x = marker_x + ring * math.cos(angle)
+            center_y = marker_y + ring * math.sin(angle)
+            text_x = min(
+                max(2.0, center_x - text_width / 2.0),
+                max(2.0, width - text_width - 2.0),
+            )
+            text_y = min(
+                max(2.0, center_y - text_height / 2.0),
+                max(2.0, height - text_height - 2.0),
+            )
+            rect = (
+                text_x - 1,
+                text_y - 1,
+                text_x + text_width + 1,
+                text_y + text_height + 1,
+            )
+            overlap = sum(_rectangle_overlap(rect, other) for other in occupied)
+            if overlap <= 0.0:
+                return text_x, text_y
+            candidates.append((overlap, ring_index, text_x, text_y))
+    best = min(candidates, key=lambda item: (item[0], item[1]))
+    return best[2], best[3]
+
+
+def _rectangle_overlap(
+    first: tuple[float, float, float, float],
+    second: tuple[float, float, float, float],
+) -> float:
+    """Return the intersection area of two axis-aligned rectangles."""
+    left = max(first[0], second[0])
+    top = max(first[1], second[1])
+    right = min(first[2], second[2])
+    bottom = min(first[3], second[3])
+    if right <= left or bottom <= top:
+        return 0.0
+    return (right - left) * (bottom - top)
+
+
+def _save_comparison_matched_summary(
+    session_dir: Path,
+    sources: list[dict[str, Any]],
+    registered_sources: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
+) -> str | None:
+    """Save a summary image with matched common sunspot IDs plotted on each tile."""
+    if not sources:
+        return None
+    source_slots = (
+        _registered_source_slots(sources, registered_sources)
+        if registered_sources is not None
+        else list(sources[:4]) + [None] * max(0, 4 - len(sources))
+    )
+    detections_by_source = _load_matched_detections(session_dir, sources)
+    image_size = 800
+    radius_fraction = 0.43
+    tile_size = 440
+    header_height = 110
+    sheet = Image.new("RGB", (tile_size * 4, tile_size + header_height), (24, 24, 24))
+    draw = ImageDraw.Draw(sheet)
+    font = ImageFont.load_default(size=12)
+    header_font = ImageFont.load_default(size=13)
+    draw.text(
+        (16, 12),
+        "Comparison - Matched sunspots",
+        fill=(245, 245, 245),
+        font=header_font,
+    )
+    draw.text(
+        (16, 36),
+        "Yellow circle / CSxxxx = matched common ID. Gray dot = unmatched.",
+        fill=(175, 175, 175),
+        font=font,
+    )
+
+    for index in range(4):
+        left = index * tile_size
+        source = source_slots[index] if index < len(source_slots) else None
+        if source is None:
+            if registered_sources is not None and index < len(registered_sources):
+                draw.text(
+                    (left + 12, 72),
+                    str(registered_sources[index]["source_id"]),
+                    fill=(245, 245, 245),
+                    font=font,
+                )
+            draw.text(
+                (left + 16, 96),
+                "Not processed",
+                fill=(150, 150, 150),
+                font=font,
+            )
+            continue
+
+        source_id = str(source["source_id"])
+        stages_folder = Path(source["output_dir"]) / ".comparison_stages"
+        stage_path = stages_folder / f"{MATCHED_SUMMARY_STAGE}.npy"
+        if not stage_path.is_file():
+            stage_path = stages_folder / "raw.npy"
+        if not stage_path.is_file():
+            draw.text(
+                (left + 16, 96),
+                "Stage image unavailable",
+                fill=(220, 120, 120),
+                font=font,
+            )
+            continue
+
+        stage_array = np.load(stage_path, allow_pickle=False)
+        display = _display_stage_image(
+            stage_array,
+            source["transform"],
+            binary=False,
+            output_size=image_size,
+        )
+        tile_image = Image.fromarray(display).convert("RGB")
+        tile_image.thumbnail((tile_size - 24, tile_size - 24))
+        detections = detections_by_source.get(source_id, [])
+        matched_count = sum(1 for item in detections if item["matched"])
+        _draw_matched_detections(
+            tile_image,
+            detections,
+            output_size=image_size,
+            radius_fraction=radius_fraction,
+            font=font,
+        )
+        draw.text(
+            (left + 12, 72),
+            f"{source_id}  |  {len(detections)} spots  |  matched {matched_count}",
+            fill=(245, 245, 245),
+            font=header_font,
+        )
+        paste_x = left + (tile_size - tile_image.width) // 2
+        paste_y = 108 + (tile_size - 24 - tile_image.height) // 2
+        sheet.paste(tile_image, (paste_x, paste_y))
+
+    output_path = session_dir / MATCHED_SUMMARY_FILENAME
+    sheet.save(output_path)
+    return output_path.name
+
+
+def _run_orientation_editor(
+    plan: ComparisonPlan,
+    preview_cache: dict[
+        str,
+        tuple[np.ndarray, tuple[tuple[float, float], float], SolarGeometry, SolarTransform],
+    ],
+    preview_slots_by_source: dict[
+        str,
+        tuple[str, np.ndarray | None, SolarTransform | None],
+    ],
+    active_overrides: dict[str, Orientation],
+    editor_settings: dict[str, Any],
+    run_logger: RunLogger,
+) -> tuple[dict[str, Orientation] | None, dict[str, Orientation]]:
+    """Show the optional manual orientation dialog and persist its result.
+
+    Returns the adjusted orientations (``None`` when the dialog was skipped or
+    cancelled) and the overrides that are currently persisted. Cancelling keeps
+    the configured YAML orientation, which is the least surprising behaviour for
+    a non-interactive fallback.
+    """
+    provided_ids = [
+        sample.source_id
+        for sample in plan.samples
+        if sample.error is None and sample.source_id is not None
+    ]
+    available_ids = [source_id for source_id in provided_ids if source_id in preview_cache]
+    if len(available_ids) < 2:
+        LOGGER.warning(
+            "向き調整ダイアログには2観測所以上の有効な画像が必要です。YAML の向きで続行します。"
+        )
+        return None, active_overrides
+
+    reference_id = editor_settings["reference_source_id"]
+    if reference_id not in available_ids:
+        if reference_id is not None:
+            LOGGER.warning(
+                "reference_source_id=%s は利用できません。先頭の観測所を基準にします。",
+                reference_id,
+            )
+        reference_id = available_ids[0]
+
+    display_names = {
+        str(source["source_id"]): str(source["display_name"])
+        for source in plan.sources
+    }
+    reference_image, _reference_geometry_tuple, reference_geometry, reference_transform = (
+        preview_cache[reference_id]
+    )
+    reference = ReferenceOverlay(
+        source_id=reference_id,
+        source_name=display_names.get(reference_id, reference_id),
+        image=reference_image,
+        geometry=reference_geometry,
+        orientation=reference_transform.orientation,
+    )
+
+    entries = [
+        OrientationEntry(
+            source_id=source_id,
+            source_name=display_names.get(source_id, source_id),
+            image=preview_cache[source_id][0],
+            geometry=preview_cache[source_id][2],
+            orientation=preview_cache[source_id][3].orientation,
+            base_orientation=plan.base_orientations.get(
+                source_id,
+                preview_cache[source_id][3].orientation,
+            ),
+        )
+        for source_id in available_ids
+        if source_id != reference_id
+    ]
+    if not entries:
+        LOGGER.warning("向き調整の対象がありません。YAML の向きで続行します。")
+        return None, active_overrides
+
+    try:
+        adjusted = edit_orientations(
+            reference,
+            entries,
+            int(editor_settings["preview_size"]),
+        )
+    except Exception:
+        LOGGER.exception(
+            "向き調整ダイアログを表示できませんでした。YAML の向きで続行します。"
+        )
+        return None, active_overrides
+    if adjusted is None:
+        LOGGER.info("向き調整はキャンセルされました。YAML の向きで続行します。")
+        return None, active_overrides
+
+    for source_id, orientation in adjusted.items():
+        cached = preview_cache.get(source_id)
+        if cached is None:
+            continue
+        image, geometry_tuple, geometry, _previous_transform = cached
+        transform = SolarTransform(geometry, orientation)
+        preview_cache[source_id] = (image, geometry_tuple, geometry, transform)
+        preview_slots_by_source[source_id] = (
+            f"{source_id} / {display_names.get(source_id, source_id)}",
+            image,
+            transform,
+        )
+
+    # Keep overrides for sources that were not part of this dialog so that a
+    # partially supplied day does not silently discard another day's values.
+    saved_overrides = dict(active_overrides)
+    for source_id, orientation in adjusted.items():
+        base_orientation = plan.base_orientations.get(source_id)
+        if base_orientation is None:
+            continue
+        if _orientations_equivalent(orientation, base_orientation):
+            saved_overrides.pop(source_id, None)
+        else:
+            saved_overrides[source_id] = orientation
+    try:
+        _write_orientation_overrides(
+            plan.orientation_overrides_path,
+            plan.comparison_date,
+            saved_overrides,
+        )
+    except OSError:
+        LOGGER.exception(
+            "向きの上書き設定を保存できませんでした: %s",
+            plan.orientation_overrides_path,
+        )
+        return adjusted, active_overrides
+
+    run_logger.record_event(
+        "comparison_orientation_overrides_saved",
+        {
+            "path": str(plan.orientation_overrides_path),
+            "override_count": len(saved_overrides),
+            "overrides": {
+                source_id: {
+                    "north_angle_deg": round(orientation.north_angle_deg, 4),
+                    "flip_x": bool(orientation.flip_x),
+                    "offset_normalized": {
+                        "x": round(orientation.offset_x, 6),
+                        "y": round(orientation.offset_y, 6),
+                    },
+                }
+                for source_id, orientation in saved_overrides.items()
+            },
+        },
+    )
+    return adjusted, saved_overrides
+
+
 def run_comparison(
     plan: ComparisonPlan,
     base_config: dict[str, Any],
@@ -1003,6 +1677,13 @@ def run_comparison(
     matching_tolerance = comparison_settings["matching_tolerance_normalized"]
     angular_min = comparison_settings["angular_radius_warning_min_arcsec"]
     angular_max = comparison_settings["angular_radius_warning_max_arcsec"]
+    editor_settings = _load_orientation_editor_settings(base_config)
+    active_overrides = dict(plan.orientation_overrides)
+    effective_orientations = {
+        sample.source_id: sample.orientation
+        for sample in plan.samples
+        if sample.source_id is not None and sample.orientation is not None
+    }
 
     result_rows: list[dict[str, Any]] = []
     successful_sources: list[dict[str, Any]] = []
@@ -1078,6 +1759,18 @@ def run_comparison(
                 exc_info=True,
             )
 
+    if editor_settings["enabled"] and preview_cache:
+        adjusted, active_overrides = _run_orientation_editor(
+            plan,
+            preview_cache,
+            preview_slots_by_source,
+            active_overrides,
+            editor_settings,
+            run_logger,
+        )
+        if adjusted is not None:
+            effective_orientations.update(adjusted)
+
     for sample_index, sample in enumerate(plan.samples, start=1):
         if sample.error is not None:
             result_rows.append(
@@ -1116,7 +1809,11 @@ def run_comparison(
                     image_path=sample.image_path,
                 )
                 geometry = SolarGeometry(geometry_tuple[0], geometry_tuple[1])
-                transform = SolarTransform(geometry, sample.orientation)
+                effective_orientation = effective_orientations.get(
+                    sample.source_id,
+                    sample.orientation,
+                )
+                transform = SolarTransform(geometry, effective_orientation)
             else:
                 image, geometry_tuple, geometry, transform = cached_preview
             preview_slots_by_source[sample.source_id] = (
@@ -1220,7 +1917,7 @@ def run_comparison(
                     sample.source_id,
                     sample.image_path,
                     geometry,
-                    sample.orientation,
+                    transform.orientation,
                     normalized_polygons,
                 )
                 run_logger.record_event(
@@ -1338,6 +2035,20 @@ def run_comparison(
                     csv_name,
                     successful_sources,
                 )
+        matched_summary_image = _save_comparison_matched_summary(
+            run_logger.session_dir,
+            successful_sources,
+            plan.sources,
+        )
+        if matched_summary_image is not None:
+            summary_images.append(matched_summary_image)
+            run_logger.record_event(
+                "comparison_matched_summary_saved",
+                {
+                    "path": str(run_logger.session_dir / matched_summary_image),
+                    "stage": MATCHED_SUMMARY_STAGE,
+                },
+            )
         for source in successful_sources:
             shutil.rmtree(
                 Path(source["output_dir"]) / ".comparison_stages",
@@ -1370,6 +2081,27 @@ def run_comparison(
                 "min": angular_min,
                 "max": angular_max,
                 "unit": "arcsec",
+            },
+            "orientation_editor": {
+                "enabled": bool(editor_settings["enabled"]),
+                "reference_source_id": editor_settings["reference_source_id"],
+                "preview_size": editor_settings["preview_size"],
+            },
+        },
+        "orientation_overrides": {
+            "path": str(plan.orientation_overrides_path)
+            if plan.orientation_overrides_path.is_file()
+            else None,
+            "applied": {
+                source_id: {
+                    "north_angle_deg": orientation.north_angle_deg,
+                    "flip_x": bool(orientation.flip_x),
+                    "offset_normalized": {
+                        "x": orientation.offset_x,
+                        "y": orientation.offset_y,
+                    },
+                }
+                for source_id, orientation in active_overrides.items()
             },
         },
         "comparison_summary_images": summary_images,

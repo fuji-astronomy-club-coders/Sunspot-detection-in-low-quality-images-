@@ -1,5 +1,6 @@
 # 4観測所を必ず登録します。向きの指定方式は観測所ごとに fixed / per_sample を選べます。
 # north_vector は向きのみ（+X右、+Y上）。north_angle_deg は度（0°=+X、反時計回り）です。天文学の位置角ではありません。flip_x は左右反転の真偽値です。
+# offset_normalized は任意です。共通座標上の平行移動で、太陽半径を1とした x / y（各 -1～1、+Y は北）です。
 # 以下の方向値・表示名は入力例であり、実観測所の設定値ではありません。
 sources:
   - source_id: source_01
@@ -7,6 +8,7 @@ sources:
     orientation_policy: fixed
     north_vector: {x: 0.0, y: 1.0}  # 向きのみ。+Y は北（上）
     flip_x: false  # 左右反転の有無（真偽値）
+    # offset_normalized: {x: 0.0, y: 0.0}  # 任意。共通座標上の平行移動（太陽半径=1）
 
   - source_id: source_02
     display_name: "観測所B（仮）"

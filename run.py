@@ -153,17 +153,20 @@ def main() -> int:
             source = next(
                 item for item in plan.sources if item["source_id"] == sample.source_id
             )
-            direction_source = (
-                "sources.yaml"
-                if source["orientation_policy"] == "fixed"
-                else "comparison.yaml"
-            )
+            if sample.source_id in plan.orientation_overrides:
+                direction_source = "orientation_overrides.yaml"
+            elif source["orientation_policy"] == "fixed":
+                direction_source = "sources.yaml"
+            else:
+                direction_source = "comparison.yaml"
             print(
                 f"  - {sample.source_id}: {sample.image_path.name}; "
                 f"{sample.pixel_scale:g} arcsec/pixel; "
                 f"north_vector={sample.orientation.north_vector}; "
                 f"north_angle_deg={sample.orientation.north_angle_deg:g}; "
                 f"flip_x={sample.orientation.flip_x}; "
+                f"offset_normalized=({sample.orientation.offset_x:g}, "
+                f"{sample.orientation.offset_y:g}); "
                 f"方向の取得元={direction_source}"
             )
         for source in plan.sources:

@@ -66,6 +66,48 @@ class SolarTransformTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             Orientation((0.0, 0.0))
 
+    def test_offset_translates_common_coordinates(self) -> None:
+        transform = SolarTransform(
+            self.geometry,
+            Orientation((0.0, 1.0), offset=(0.25, -0.1)),
+        )
+        self.assertEqual(transform.pixel_to_normalized(150.0, 100.0), (1.25, -0.1))
+        self.assertEqual(transform.pixel_to_normalized(100.0, 50.0), (0.25, 0.9))
+        restored = transform.normalized_to_pixel(1.25, -0.1)
+        np.testing.assert_allclose(restored, (150.0, 100.0), atol=1e-12)
+
+    def test_common_view_matrix_applies_offset_translation(self) -> None:
+        offset = (0.25, -0.1)
+        transform = SolarTransform(self.geometry, Orientation((0.0, 1.0), offset=offset))
+        matrix = transform.common_view_matrix(output_size=101, radius_fraction=0.4)
+        affine = np.vstack([matrix, [0.0, 0.0, 1.0]])
+
+        mapped = affine @ np.array([100.0, 100.0, 1.0])
+        target_radius = 101 * 0.4
+        self.assertAlmostEqual(mapped[0], 50.0 + target_radius * offset[0])
+        self.assertAlmostEqual(mapped[1], 50.0 - target_radius * offset[1])
+
+    def test_common_view_matrix_maps_center_and_disk_edge(self) -> None:
+        transform = SolarTransform(self.geometry, Orientation((0.0, 1.0)))
+        matrix = transform.common_view_matrix(output_size=101, radius_fraction=0.4)
+        affine = np.vstack([matrix, [0.0, 0.0, 1.0]])
+
+        def warp(x: float, y: float) -> tuple[float, float]:
+            mapped = affine @ np.array([x, y, 1.0])
+            return float(mapped[0]), float(mapped[1])
+
+        center_x, center_y = warp(100.0, 100.0)
+        self.assertAlmostEqual(center_x, 50.0)
+        self.assertAlmostEqual(center_y, 50.0)
+
+        # North up: image-right is +X, image-up is +Y (north).
+        edge_x, edge_y = warp(150.0, 100.0)
+        self.assertAlmostEqual(edge_x, 90.4)
+        self.assertAlmostEqual(edge_y, 50.0)
+        north_x, north_y = warp(100.0, 50.0)
+        self.assertAlmostEqual(north_x, 50.0)
+        self.assertAlmostEqual(north_y, 9.6)
+
 
 if __name__ == "__main__":
     unittest.main()

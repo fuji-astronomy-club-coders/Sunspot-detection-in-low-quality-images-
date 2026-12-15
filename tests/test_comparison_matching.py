@@ -5,10 +5,17 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import numpy as np
+from PIL import Image
+
 from src.package.comparison import (
+    MATCHED_SUMMARY_FILENAME,
     _auto_match_common_spots,
+    _load_matched_detections,
+    _place_label,
     _registered_source_slots,
     _read_csv,
+    _save_comparison_matched_summary,
     _write_common_coordinate_csv,
 )
 from src.package.solar_coordinates import Orientation, SolarGeometry, SolarTransform
@@ -163,6 +170,130 @@ class ComparisonMatchingTests(unittest.TestCase):
         self.assertEqual(
             [None if slot is None else slot["source_id"] for slot in slots],
             ["first", None, None, "fourth"],
+        )
+
+    def test_matched_summary_draws_common_ids_and_unmatched_dots(self) -> None:
+        """The matched sheet marks common IDs and keeps unmatched detections."""
+        output_dir = self.root / "source_01"
+        stages = output_dir / ".comparison_stages"
+        stages.mkdir(parents=True)
+        np.save(stages / "raw.npy", np.zeros((64, 64), dtype=np.float32))
+        statistics = (
+            self.root
+            / "common_coordinates"
+            / "source_01"
+            / "sunspot_statistics.csv"
+        )
+        statistics.parent.mkdir(parents=True)
+        fieldnames = [
+            "sunspot_id",
+            "label",
+            "centroid_x_common",
+            "centroid_y_common",
+            "common_sunspot_id",
+            "matched_source_count",
+            "match_status",
+        ]
+        with statistics.open("w", encoding="utf-8-sig", newline="") as file:
+            writer = csv.DictWriter(file, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerow(
+                {
+                    "sunspot_id": "1",
+                    "label": "4",
+                    "centroid_x_common": "0.000000",
+                    "centroid_y_common": "0.000000",
+                    "common_sunspot_id": "CS0001",
+                    "matched_source_count": "2",
+                    "match_status": "matched",
+                }
+            )
+            writer.writerow(
+                {
+                    "sunspot_id": "2",
+                    "label": "5",
+                    "centroid_x_common": "-0.600000",
+                    "centroid_y_common": "0.400000",
+                    "common_sunspot_id": "",
+                    "matched_source_count": "1",
+                    "match_status": "unmatched",
+                }
+            )
+        transform = SolarTransform(
+            SolarGeometry((32.0, 32.0), 24.0),
+            Orientation((0.0, 1.0)),
+        )
+        sources = [
+            {
+                "source_id": "source_01",
+                "source_name": "Test",
+                "image": "source_01.tif",
+                "output_dir": str(output_dir),
+                "transform": transform,
+            }
+        ]
+
+        name = _save_comparison_matched_summary(self.root, sources)
+
+        self.assertEqual(name, MATCHED_SUMMARY_FILENAME)
+        with Image.open(self.root / MATCHED_SUMMARY_FILENAME) as sheet:
+            self.assertEqual(sheet.size, (440 * 4, 550))
+            pixels = np.asarray(sheet.convert("RGB"))
+        yellow = (
+            (pixels[..., 0] > 200)
+            & (pixels[..., 1] > 150)
+            & (pixels[..., 2] < 120)
+        )
+        self.assertGreater(int(yellow.sum()), 20)
+        # The matched marker sits at the solar centre of the first tile.
+        centre_region = yellow[296:336, 200:240]
+        self.assertGreater(int(centre_region.sum()), 10)
+
+    def test_matched_summary_is_skipped_without_sources(self) -> None:
+        self.assertIsNone(_save_comparison_matched_summary(self.root, []))
+
+    def test_matched_detections_keep_common_ids_and_status(self) -> None:
+        statistics = (
+            self.root
+            / "common_coordinates"
+            / "source_01"
+            / "sunspot_statistics.csv"
+        )
+        statistics.parent.mkdir(parents=True)
+        statistics.write_text(
+            "sunspot_id,centroid_x_common,centroid_y_common,"
+            "common_sunspot_id,match_status\n"
+            "1,0.1,0.2,CS0001,matched\n"
+            "2,0.3,not-a-number,,\n",
+            encoding="utf-8-sig",
+        )
+        sources = [{"source_id": "source_01", "output_dir": str(self.root / "source_01")}]
+
+        detections = _load_matched_detections(self.root, sources)
+
+        self.assertEqual(len(detections["source_01"]), 1)
+        self.assertTrue(detections["source_01"][0]["matched"])
+        self.assertEqual(detections["source_01"][0]["common_id"], "CS0001")
+
+    def test_place_label_moves_away_from_occupied_rectangles(self) -> None:
+        occupied = [(100.0, 100.0, 140.0, 116.0)]
+
+        text_x, text_y = _place_label(
+            400,
+            300,
+            120.0,
+            108.0,
+            38,
+            12,
+            occupied,
+        )
+
+        rect = (text_x - 1, text_y - 1, text_x + 39, text_y + 13)
+        self.assertTrue(
+            rect[2] <= occupied[0][0]
+            or rect[0] >= occupied[0][2]
+            or rect[3] <= occupied[0][1]
+            or rect[1] >= occupied[0][3]
         )
 
     def test_matching_group_respects_maximum_pairwise_distance(self) -> None:

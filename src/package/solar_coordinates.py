@@ -26,10 +26,18 @@ class SolarGeometry:
 
 @dataclass(frozen=True, slots=True)
 class Orientation:
-    """Solar north in Cartesian image-plane coordinates (+X right, +Y up)."""
+    """Solar north and manual translation in Cartesian image-plane coordinates.
+
+    ``north_vector`` and ``flip_x`` describe the rotation/mirror used to build
+    the common coordinate basis. ``offset`` is an additional translation in
+    normalized solar-radius units (+X right, +Y north). It is used as a manual
+    approximation for displacements such as solar rotation between observation
+    times; the origin of the common coordinates moves by this amount.
+    """
 
     north_vector: tuple[float, float]
     flip_x: bool = False
+    offset: tuple[float, float] = (0.0, 0.0)
 
     def __post_init__(self) -> None:
         north_x, north_y = self.north_vector
@@ -37,12 +45,25 @@ class Orientation:
             raise ValueError("north_vector は有限値である必要があります。")
         if np.hypot(north_x, north_y) == 0:
             raise ValueError("north_vector にゼロベクトルは指定できません。")
+        offset_x, offset_y = self.offset
+        if not np.isfinite(offset_x) or not np.isfinite(offset_y):
+            raise ValueError("offset は有限値である必要があります。")
 
     @property
     def north_angle_deg(self) -> float:
         """Return the Cartesian polar angle from +X, normalized to [0, 360)."""
         angle = float(np.degrees(np.arctan2(self.north_vector[1], self.north_vector[0])) % 360.0)
         return 0.0 if np.isclose(angle, 360.0) or np.isclose(angle, 0.0) else angle
+
+    @property
+    def offset_x(self) -> float:
+        """Return the horizontal translation in solar-radius units."""
+        return float(self.offset[0])
+
+    @property
+    def offset_y(self) -> float:
+        """Return the vertical (north-positive) translation in solar-radius units."""
+        return float(self.offset[1])
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,14 +96,21 @@ class SolarTransform:
             [x - self.geometry.center[0], y - self.geometry.center[1]],
             dtype=np.float64,
         ) / self.geometry.radius
-        return float(np.dot(displacement, positive_x)), float(np.dot(displacement, north))
+        return (
+            float(np.dot(displacement, positive_x)) + self.orientation.offset_x,
+            float(np.dot(displacement, north)) + self.orientation.offset_y,
+        )
 
     def normalized_to_pixel(self, x: float, y: float) -> tuple[float, float]:
         """Convert one normalized solar coordinate to image pixels."""
         positive_x, north = self._basis
+        translated = np.asarray(
+            [x - self.orientation.offset_x, y - self.orientation.offset_y],
+            dtype=np.float64,
+        )
         displacement = (
-            np.asarray([x, y], dtype=np.float64)[0] * positive_x
-            + np.asarray([x, y], dtype=np.float64)[1] * north
+            translated[0] * positive_x
+            + translated[1] * north
         ) * self.geometry.radius
         return (
             float(self.geometry.center[0] + displacement[0]),
@@ -124,6 +152,49 @@ class SolarTransform:
         ]
         return self.pixel_points_to_normalized(corners)
 
+    def common_view_matrix(
+        self,
+        output_size: int,
+        radius_fraction: float = 0.43,
+    ) -> NDArray[np.float64]:
+        """Return a 2x3 affine matrix that warps image pixels into the common view.
+
+        The common view is a square image with the solar center at the middle,
+        +X right and +Y up, and the solar disk drawn with radius
+        ``output_size * radius_fraction``. ``orientation.offset`` shifts the
+        image inside that view. It is used for previews and the comparison
+        summary tiles so both share identical geometry.
+        """
+        if output_size <= 0:
+            raise ValueError("output_size は正の整数にしてください。")
+        if not np.isfinite(radius_fraction) or radius_fraction <= 0:
+            raise ValueError("radius_fraction は正の有限値にしてください。")
+        positive_x, north = self._basis
+        center_x, center_y = self.geometry.center
+        offset_x, offset_y = self.orientation.offset
+        target_center = (output_size - 1) / 2.0
+        target_radius = output_size * radius_fraction
+        scale = target_radius / self.geometry.radius
+        return np.asarray(
+            [
+                [
+                    scale * positive_x[0],
+                    scale * positive_x[1],
+                    target_center
+                    - scale * (positive_x[0] * center_x + positive_x[1] * center_y)
+                    + target_radius * offset_x,
+                ],
+                [
+                    -scale * north[0],
+                    -scale * north[1],
+                    target_center
+                    + scale * (north[0] * center_x + north[1] * center_y)
+                    - target_radius * offset_y,
+                ],
+            ],
+            dtype=np.float64,
+        )
+
     def as_dict(self) -> dict[str, Any]:
         """Return the effective transform inputs for reproducibility logs."""
         positive_x, north = self._basis
@@ -134,8 +205,10 @@ class SolarTransform:
             [float(north[0] / radius), float(north[1] / radius)],
         ]
         offset = [
-            float(-(positive_x[0] * center_x + positive_x[1] * center_y) / radius),
-            float(-(north[0] * center_x + north[1] * center_y) / radius),
+            float(-(positive_x[0] * center_x + positive_x[1] * center_y) / radius)
+            + self.orientation.offset_x,
+            float(-(north[0] * center_x + north[1] * center_y) / radius)
+            + self.orientation.offset_y,
         ]
         return {
             "coordinate_system": "solar_disk_normalized",
@@ -153,4 +226,9 @@ class SolarTransform:
                 "y": float(self.orientation.north_vector[1]),
             },
             "flip_x": bool(self.orientation.flip_x),
+            "offset_normalized": {
+                "x": self.orientation.offset_x,
+                "y": self.orientation.offset_y,
+                "unit": "solar_radius_fraction",
+            },
         }

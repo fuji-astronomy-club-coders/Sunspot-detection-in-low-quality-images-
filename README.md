@@ -121,7 +121,7 @@ run.bat --venv --compare source_input\2026-11-02
 run.bat --compare "E:\SolarData\2026-11-02"
 ```
 
-比較モードでは4画像同期マスク編集、方向軸表示、north_vector または 0～360°の north_angle_deg による方向指定、解析段階別比較サマリー、画像座標・共通座標で分割したCSV、黒点の自動対応付けを利用できます。詳しい準備と出力仕様は [比較モード利用マニュアル](docs/comparison_mode_manual.md) を参照してください。従来の `python run.py` / `run.bat` による単一画像モードは変更ありません。
+比較モードでは4画像同期マスク編集、方向軸表示、north_vector または 0～360°の north_angle_deg による方向指定、`offset_normalized` による平行移動補正、解析段階別比較サマリー、画像座標・共通座標で分割したCSV、黒点の自動対応付けを利用できます。`src/config.yaml` の `Comparison.orientation_editor.enabled` を `true` にすると、解析前に基準観測所と重ね合わせながら回転角・`flip_x`・平行移動を手動調整できます。調整結果は日付フォルダーの `orientation_overrides.yaml` に保存され、`sources.yaml` は変更しません。詳しい準備と出力仕様は [比較モード利用マニュアル](docs/comparison_mode_manual.md) を参照してください。従来の `python run.py` / `run.bat` による単一画像モードは変更ありません。
 
 
 ## 保存済みMIN2結果の再利用

@@ -8,7 +8,7 @@
 # ============================================================
 
 Processing:
-  mode: "lightweight"  # "lightweight" または "full"
+  mode: "full"  # "lightweight" または "full"
 
 Paths:
   input_image: '?Dialog?'
@@ -108,3 +108,11 @@ Comparison:
   angular_radius_warning_arcsec:
     min: 900.0
     max: 1000.0
+  # 実行時に北方向と平行移動を手動調整するダイアログ。
+  # 有効にすると、解析前に基準観測所との重ね合わせを見ながら
+  # 回転角・flip_x・offset_normalized を調整できます。結果は日付フォルダーの
+  # orientation_overrides.yaml に保存され、sources.yaml は変更しません。
+  orientation_editor:
+    enabled: true
+    reference_source_id: source_03  # 省略・null の場合は先頭の有効な観測所
+    preview_size: 720               # プレビュー画像の一辺（240～2000）

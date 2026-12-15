@@ -40,6 +40,7 @@
 - 画像解析そのものでは元画像を回転・反転・リサイズしません。マスクと黒点の座標を共通座標へ変換します。
 - マスク選択画面では4画像を2×2で表示し、1画像を編集すると、選択中の範囲が残りの画像にもリアルタイムに同期します。
 - 各画像にはデカルト座標の +X / +Y 北方向軸を重ねて表示します。
+- 設定で有効にすると、解析前に基準観測所（既定は SDO）と重ね合わせながら、回転角・`flip_x`・平行移動（`offset_normalized`）を手動調整できます（§3-5）。調整結果は `sources.yaml` ではなく日付フォルダーの `orientation_overrides.yaml` に保存されます。
 - 解析フロー（Raw / 周縁減光補正 / 強調 / 二値抽出）ごとに、共通方向へそろえた比較サマリー画像を保存します。
 - 黒点重心の近さに基づく観測所間の自動対応付けを行い、対応した候補には共通IDを付与します。
 
@@ -88,6 +89,7 @@ source_input/                         # 入力データルート（場所は任�
 │  └─ 2026-11-02_source_01.json
 └─ 2026-11-02/                        # 日付フォルダー（フォルダー名が比較日付）
    ├─ comparison.yaml
+   ├─ orientation_overrides.yaml     # 向き調整ダイアログの結果（任意・自動作成）
    ├─ source_01.tif
    └─ source_04.tif
 ```
@@ -110,6 +112,7 @@ source_input/                         # 入力データルート（場所は任�
 | `pixel_scale_arcsec_per_pixel` | 秒角/画素（arcsec/pixel）。画像ごとに指定 | 角半径は `solar_radius_px × pixel_scale_arcsec_per_pixel`。警告範囲 900～1000 は秒角であり、画素ではありません |
 | `north_angle_deg` | 度（°）。0° = +X（右）、反時計回りが正 | 天文学で用いる位置角（北から東回り）ではありません |
 | `north_vector` | 向きのみ。ベクトルの長さは無視 | +X は右、+Y は北（上）。画素座標の +Y とは向きが逆です |
+| `offset_normalized` | 共通座標上の平行移動。太陽半径を 1 とした `x` / `y`（+X 右・+Y 北） | 太陽半径の -1～1。回転角とは独立です。自転などによる位置ズレの手動補正に使います |
 | `*_px` 列（単一画像・`image_coordinates/`） | 画素（px）。左上原点、0始まり、+Y が下 | `*_common` と同じグラフへそのまま重ねると、符号・尺度が一致しません |
 | `*_common` 列（`common_coordinates/`） | 太陽半径を 1 とする共通座標。太陽中心原点、+Y が北 | `area_px` は例外で、共通座標CSV内でも画素数のままです |
 | 除外一覧CSVの重心・外接矩形 | `common_coordinates/` では共通座標、`image_coordinates/` では画素 | 1つの除外一覧CSVに、画素の補足列が併存する場合があります |
@@ -133,10 +136,11 @@ source_input/                         # 入力データルート（場所は任�
 2. 北方向が +Y に一致するよう回転する（`north_vector` または `north_angle_deg` を使用）。
 3. `flip_x: true` なら X の符号を反転する。
 4. 太陽半径（画素）で割り、無次元化する。
+5. `offset_normalized` があれば共通座標へ加算する（画像の内容が `x` / `y` の方向へ移動します）。
 
 共通座標では太陽円盤の縁が原点から距離 1 の位置になります。したがって `X² + Y² ≤ 1` が円盤内を表します。マスクは逆変換により、各画像の画素座標へ戻して適用します。
 
-### 3-3. 北方向と `flip_x`
+### 3-3. 北方向・`flip_x`・平行移動
 
 方向設定に使うデカルト座標系は、原点を太陽中心とし、+X を画像上の右方向、+Y を太陽北方向（上方向）とします。元画像の画素座標は左上が原点、右が +X、下が +Y です。画素中心を整数とし、`(0, 0)` は左上画素の中心です。
 
@@ -171,13 +175,77 @@ source_input/                         # 入力データルート（場所は任�
 
 > 以前の比較モード設定で `north_vector` のY成分を画像座標（下向きが正）として入力していた場合は、新しいデカルト規約へ移行するときにY成分の符号を反転してください。たとえば、以前の `{x: 0, y: -1}`（画像上向き）は、現在の `{x: 0, y: 1}` です。
 
+**平行移動（`offset_normalized`）**
+
+観測時刻の違いによる太陽自転などの位置ズレは、`offset_normalized` で共通座標上に平行移動を加えて補正できます。回転角や `flip_x` とは独立した設定です。
+
+```yaml
+offset_normalized:
+  x: 0.02    # +X（右）方向へ太陽半径の2%
+  y: -0.01   # +Y（北）方向へ太陽半径の-1%（= 南へ1%）
+```
+
+- 単位は太陽半径を 1 とした無次元量です。`x` と `y` の2キーだけを持つ辞書にし、それぞれ -1～1 の有限値にしてください。画素に換算するには、その画像の `solar_radius_px` を掛けます。
+- 画像の内容が指定した方向へ移動します。たとえば `x: 0.02` は、その観測所の太陽像を共通座標上で右へ太陽半径の2%動かします。
+- マスク・黒点座標・比較サマリー画像のすべてに同じ平行移動が適用されます。
+- 日付ごとに値が変わる補正なので、`fixed` の観測所でも `comparison.yaml` のサンプルに `offset_normalized` を書けます。指定しない場合は `(0, 0)` です。
+
+> 平行移動は回転角の誤差を吸収するものではありません。黒点の位置が中心から離れるほどズレが大きい場合は、まず `north_angle_deg` を調整してください。向きが合っているのに全体が一方向へずれる場合に `offset_normalized` を使います。
+
+### 3-5. 手動の向き・位置調整ダイアログ
+
+`src/config.yaml` の `Comparison.orientation_editor.enabled` を `true` にすると、解析の直前に向き調整ダイアログが開きます。YAML に書いた向きと平行移動を出発点にして、基準観測所との重ね合わせを見ながら回転角・`flip_x`・平行移動を調整できます。
+
+```yaml
+Comparison:
+  orientation_editor:
+    enabled: true
+    reference_source_id: source_03   # 基準にする観測所。null なら先頭の有効な観測所
+    preview_size: 720                # プレビュー画像の一辺（240～2000）
+```
+
+ダイアログの見方と操作:
+
+- **赤**が基準観測所、**緑**が選択中の観測所です。向きが一致しているほど黄白色に重なります。
+- 上部の一覧で調整する観測所を選びます。基準観測所は一覧に表示されず、編集できません。
+- スライダーまたは数値入力（0.1° 単位、0～360°）で `north_angle_deg` を変更します。数値は §3-3 と同じ規約（0° が右、反時計回りが正）です。
+- `flip_x` のチェックで左右反転を切り替えます。
+- `offset_normalized` の X / Y を数値入力するか、プレビュー画像をドラッグして平行移動します。右へドラッグすると X が、上へドラッグすると Y が増えます（太陽半径 = 1、範囲 -1～1）。
+- **Reset to YAML** で、その観測所を `sources.yaml` / `comparison.yaml` の値（回転角・`flip_x`・平行移動）へ戻します。
+- **OK** で確定し、変更した観測所を `orientation_overrides.yaml` に保存して解析を続けます。
+- **キャンセル**では変更を破棄し、YAML の向きのまま解析を続けます。比較そのものは中止されません。
+
+プレビューは指定した `preview_size` に縮小して表示するだけで、本処理は元画像の解像度で1回だけ座標変換します。調整結果は次の実行から自動で読み込まれます。
+
+#### `orientation_overrides.yaml`
+
+向き調整の結果は、日付フォルダー内の `orientation_overrides.yaml` に保存します。`sources.yaml` は書き換えません。`fixed` の観測所も含め、このファイルの値が `sources.yaml` / `comparison.yaml` より優先されます。
+
+```yaml
+schema_version: 1
+coordinate_system: solar_disk_normalized
+date: "2026-11-02"
+overrides:
+  source_02:
+    north_angle_deg: 123.4
+    flip_x: false
+    offset_normalized:
+      x: 0.02
+      y: -0.01
+```
+
+- 変更が YAML と同じ値に戻った観測所は保存されません。すべて戻した場合は、既存の `orientation_overrides.yaml` が削除されます。
+- `sources.yaml` に恒久的に反映したい場合は、表示された角度・`flip_x`・平行移動を手動で `sources.yaml`（`fixed`）または `comparison.yaml`（`per_sample`）へ転記してください。
+- ファイルを削除すれば、次回から YAML の向きだけが使われます。
+- 未登録の `source_id`、未対応のキー、0～360 の範囲外の角度、-1～1 の範囲外の `offset_normalized` などがあると、比較セット全体の入力エラーになります（§13）。
+
 ### 3-4. 北方向と `flip_x` の確かめ方
 
 新しい観測所を登録したときは、次の手順で設定を確認してください。
 
 1. 同じ日の画像で、複数の観測所に写っている大きな黒点を1つ選ぶ。
 2. 比較サマリー画像（`comparison_summary_raw.png`）で、その黒点が全観測所で同じ位置にそろっているか確認する。
-3. 位置が上下・左右で食い違う場合は、北方向の角度（180°ずれていないか）と `flip_x` を見直す。
+3. 位置が上下・左右で食い違う場合は、北方向の角度（180°ずれていないか）と `flip_x` を見直す。向きは合っているのに全体が一方向へずれる場合は `offset_normalized` を調整する。
 4. 左右だけが逆なら `flip_x` の誤りの可能性が高く、上下も逆なら北方向が180°ずれている可能性があります。
 
 ---
@@ -220,8 +288,9 @@ sources:
 | `orientation_policy` | 必須 | `fixed` または `per_sample` |
 | `north_vector` または `north_angle_deg` | fixed のみ必須 | どちらか一方。per_sample では指定不可 |
 | `flip_x` | fixed のみ必須 | `true` または `false`。per_sample では指定不可 |
+| `offset_normalized` | 任意 | `{x: .., y: ..}`。共通座標上の平行移動（太陽半径 = 1、各 -1～1）。省略時は `(0, 0)` |
 
-- `orientation_policy: fixed`: 向きが変わらない観測所です。`north_vector` または `north_angle_deg` と `flip_x` をここに登録し、全日付で再利用します。固定方向を日付別に上書きすることはできません。固定方向を変更する場合は `sources.yaml` を更新します。
+- `orientation_policy: fixed`: 向きが変わらない観測所です。`north_vector` または `north_angle_deg` と `flip_x` をここに登録し、全日付で再利用します。`comparison.yaml` で日付別に上書きすることはできません。ただし、向き調整ダイアログ（§3-5）が保存する `orientation_overrides.yaml` は日付フォルダー単位の補正として優先されます。恒久的に変更する場合は `sources.yaml` を更新してください。
 - `orientation_policy: per_sample`: 向きが変わりうる観測所です。日付ごとの `comparison.yaml` に `north_vector` または `north_angle_deg` のどちらか一方と `flip_x` を入力します。テンプレートの4か所目はこの方式です。
 - `sources.yaml` は、`comparison.yaml` と異なり**未対応のキーを許容しません**（追加項目があるとエラーになります）。ルートに `sources` 以外のキーを置くこともできません。
 - 登録順は出力画像のタイル位置・マスク選択画面の配置順を決めます（§9、§8）。登録順を変えると、比較サマリー画像の配置も変わります。
@@ -265,6 +334,7 @@ samples:
     pixel_scale_arcsec_per_pixel: 0.80
     north_angle_deg: 90.0
     flip_x: false
+    offset_normalized: {x: 0.0, y: 0.0}
 ```
 
 ### 5-4. `comparison.yaml` の項目一覧
@@ -285,6 +355,7 @@ samples:
 | `pixel_scale_arcsec_per_pixel` | 必須 | 有限かつ正の数値。画像ごとに入力 |
 | `north_vector` または `north_angle_deg` | per_sample のみ必須 | どちらか一方。fixed の観測所では指定不可 |
 | `flip_x` | per_sample のみ必須 | `true` / `false`（真偽値）。fixed の観測所では指定不可 |
+| `offset_normalized` | 任意 | `{x: .., y: ..}`。共通座標上の平行移動（太陽半径 = 1、各 -1～1）。fixed / per_sample のどちらでも指定可 |
 
 ピクセル分解能は、太陽の角半径（MIN2 の半径 × 分解能）の妥当性確認に使います。結果が 900～1000 秒角（設定で変更可）を外れると警告が出ますが、処理は継続します。X・Y 別のピクセル分解能には未対応で、等方ピクセルを前提とします。
 
@@ -352,7 +423,7 @@ run.bat --compare "E:\SolarData\2026-11-02"
 
 - 比較日付（フォルダー名から取得）
 - 登録観測所の一覧と、各観測所の向きの指定方式
-- 各サンプルの画像名・ピクセル分解能・北方向ベクトル・北方向の角度・`flip_x`・方向の取得元（`sources.yaml` か `comparison.yaml` か）
+- 各サンプルの画像名・ピクセル分解能・北方向ベクトル・北方向の角度・`flip_x`・`offset_normalized`・方向の取得元（`sources.yaml` / `comparison.yaml` / `orientation_overrides.yaml` のいずれか）
 - 入力不備でスキップされるサンプルとその理由、未提供の観測所
 - 共通マスクの扱い（テンプレート指定、または最初に成功した画像で選択）
 
@@ -371,10 +442,11 @@ run.bat --compare "E:\SolarData\2026-11-02"
 1. **入力検証**: `sources.yaml`・`comparison.yaml`・画像・`mask_template` を検査します。比較セット全体の不備はここで報告され、セッションは作られません。サンプル単位の不備はそのサンプルだけスキップされます。
 2. **セッション作成**: 出力先（`Paths.output_folder` 配下、既定は `results/`）に `session_YYYYMMDD_HHMMSS_xxxxxx/` を作成し、ログを記録し始めます。
 3. **プレビュー準備**: 有効な各画像から MIN2 で太陽中心・半径を推定します。マスク選択画面の4ペイン表示に使われます。
-4. **観測所ごとの解析**: `comparison.yaml` の記載順に、周縁減光補正 → 強調 → 黒点抽出 → マスク適用 → 統計CSV出力を行います。1つが失敗しても、残りは続行します。
-5. **共通マスクの確定**: テンプレートを指定していない場合、最初に成功した画像でマスクを選択し、そのマスクを共通座標の多角形として保存して残りの画像へ適用します（§8）。
-6. **集計**: 比較サマリー画像の作成、座標別CSVの作成、観測所間の自動対応付け、統合CSVの作成を行い、`comparison_summary.json` を書き出します。
-7. **最終確認画面**: `Display.show_final_image: true` のとき、全観測所の処理完了後に確認ウィンドウを1つだけ表示します（§9-4）。
+4. **向きの手動調整（任意）**: `Comparison.orientation_editor.enabled: true` のとき、解析前に基準観測所との重ね合わせダイアログを表示します（§3-5）。確定した向きは `orientation_overrides.yaml` に保存されます。
+5. **観測所ごとの解析**: `comparison.yaml` の記載順に、周縁減光補正 → 強調 → 黒点抽出 → マスク適用 → 統計CSV出力を行います。1つが失敗しても、残りは続行します。
+6. **共通マスクの確定**: テンプレートを指定していない場合、最初に成功した画像でマスクを選択し、そのマスクを共通座標の多角形として保存して残りの画像へ適用します（§8）。
+7. **集計**: 比較サマリー画像の作成、座標別CSVの作成、観測所間の自動対応付け、統合CSVの作成を行い、`comparison_summary.json` を書き出します。
+8. **最終確認画面**: `Display.show_final_image: true` のとき、全観測所の処理完了後に確認ウィンドウを1つだけ表示します（§9-4）。
 
 ---
 
@@ -428,7 +500,7 @@ mask_template: "../mask_templates/2026-11-02_source_01.json"
 }
 ```
 
-`created_from` には作成元の観測所・画像・日付・太陽 geometry・北方向・`flip_x` が履歴として残ります。座標の正本は `regions` の共通座標です。`vertices` は `[X, Y]` の組で、太陽半径を 1 とした共通座標（+Y が北）です。テンプレートを手で書く場合は、座標が共通座標であり画素ではないことに注意してください。
+`created_from` には作成元の観測所・画像・日付・太陽 geometry・北方向・`flip_x`・`offset_normalized` が履歴として残ります。座標の正本は `regions` の共通座標です。`vertices` は `[X, Y]` の組で、太陽半径を 1 とした共通座標（+Y が北）です。テンプレートを手で書く場合は、座標が共通座標であり画素ではないことに注意してください。
 
 ### 8-4. マスクによる除外ルール
 
@@ -510,7 +582,8 @@ results/session_YYYYMMDD_HHMMSS_xxxxxx/
 | `successful_sources` | 成功した観測所の詳細（太陽中心・半径・角半径、方向と変換行列、検出数、マスク領域数、出力先） |
 | `mask_template` | 適用した共通マスクのJSONのパス |
 | `matching` | 対応付けの結果（アルゴリズム名、許容距離、対応グループ数、対応した検出数、未対応の検出数） |
-| `comparison_settings` | 実際に使った設定。`matching.tolerance_normalized`（単位 `solar_radius_fraction`）、`angular_radius_warning_arcsec`（下限・上限、単位 `arcsec`） |
+| `comparison_settings` | 実際に使った設定。`matching.tolerance_normalized`（単位 `solar_radius_fraction`）、`angular_radius_warning_arcsec`（下限・上限、単位 `arcsec`）、`orientation_editor`（有効・基準観測所・プレビューサイズ） |
+| `orientation_overrides` | 適用した手動調整値。`path` は `orientation_overrides.yaml` のパス（なければ `null`）、`applied` は観測所ごとの `north_angle_deg`・`flip_x`・`offset_normalized` |
 | `comparison_summary_images` | 保存した比較サマリー画像のファイル名 |
 | `coordinate_csv_directories` | 座標別CSVフォルダーのパス |
 | `overall_status` | 全体ステータス（§12） |
@@ -558,6 +631,10 @@ Comparison:
   angular_radius_warning_arcsec:
     min: 900.0                    # 秒角
     max: 1000.0                   # 秒角
+  orientation_editor:
+    enabled: false                # true で向き調整ダイアログを表示（§3-5）
+    reference_source_id: source_03
+    preview_size: 720             # 240～2000
 ```
 
 | 設定 | 既定値 | 説明 |
@@ -565,6 +642,9 @@ Comparison:
 | `Comparison.matching.tolerance_normalized` | `0.025` | 観測所間の対応許容距離（太陽半径比）。正の有限値 |
 | `Comparison.angular_radius_warning_arcsec.min` | `900.0` | 太陽角半径の警告下限（秒角）。0以上 |
 | `Comparison.angular_radius_warning_arcsec.max` | `1000.0` | 太陽角半径の警告上限（秒角）。`min` 以上 |
+| `Comparison.orientation_editor.enabled` | `false` | `true` で解析前に手動の向き調整ダイアログを表示（§3-5） |
+| `Comparison.orientation_editor.reference_source_id` | `source_03` | 重ね合わせの基準にする観測所。`null` または利用不可なら先頭の有効な観測所 |
+| `Comparison.orientation_editor.preview_size` | `720` | プレビュー画像の一辺（画素）。240～2000。本処理の解像度には影響しない |
 
 実際に使われた値は `comparison_summary.json` の `comparison_settings` に記録されます。数値以外・NaN・無限大、負の値、`min` > `max` はエラーになります。
 
@@ -620,6 +700,7 @@ Comparison:
 | 日付フォルダー内の対応画像数と `samples` 件数が異なる | 画像と `samples` を1件ずつ対応させる（サブフォルダー内の画像も数えられます） |
 | `comparison.yaml` の `source_id` が `sources.yaml` に未登録 | `sources.yaml` に登録するか、IDを修正 |
 | `mask_template` で指定したファイルがない・絶対パス・入力データルートの外・内容が不正 | パスを修正するか項目を削除 |
+| `orientation_overrides.yaml` が不正（未登録 `source_id`・未対応キー・角度が0～360の範囲外・`offset_normalized` が-1～1の範囲外） | ファイルを修正するか削除する（§3-5） |
 
 **サンプル単位のスキップ**（該当サンプルのみ。残りは処理されます）
 
@@ -630,7 +711,8 @@ Comparison:
 | 画像がない・対応外形式・読み込めない・2次元でない | ファイルを確認 |
 | 分解能が未入力、0以下、NaN、無限大 | 正の数値を入力（キー名の綴りも確認） |
 | `per_sample` で方向項目が欠落・不正 | `north_vector` または `north_angle_deg` のどちらかと `flip_x` を入力 |
-| `fixed` で日付別の方向を指定 | 日付側から削除し、向きを変える場合は `sources.yaml` を更新 |
+| `offset_normalized` が不正・範囲外 | `x` と `y` だけを持つ辞書にし、それぞれ -1～1 の数値を入力（省略可） |
+| `fixed` で日付別の方向を指定 | 日付側から削除し、向きを変える場合は `sources.yaml` を更新（`offset_normalized` は日付別に指定可） |
 
 `comparison.yaml` の**追加項目はエラーになりません**（§5-5）。キー名の綴り間違いは、警告ログと、必須項目の欠落エラーで気付けます。
 
@@ -657,6 +739,15 @@ A. 前日に自動保存された `mask_templates/YYYY-MM-DD_<source_id>.json` �
 **Q. 観測所の向きが日によって変わります。**
 A. その観測所を `orientation_policy: per_sample` にし、日付ごとの `comparison.yaml` に向きを書きます。向きが固定なら `fixed` にして `sources.yaml` に登録すると、日付ごとの入力が不要になります。
 
+**Q. 向き調整ダイアログで調整した結果を `sources.yaml` に反映したいです。**
+A. ダイアログは `sources.yaml` を書き換えません。ダイアログに表示された `north_angle_deg`・`flip_x`・`offset_normalized` を、`fixed` なら `sources.yaml` へ、`per_sample` なら `comparison.yaml` へ手動で転記してください。転記後に `orientation_overrides.yaml` を削除すると、YAML の値だけが使われます。
+
+**Q. 太陽自転で黒点の位置がずれます。**
+A. 向き調整ダイアログで `offset_normalized` を調整するか、`comparison.yaml` の各サンプルに平行移動量を書いてください（§3-3、§3-5）。自動の自転補正は行わないため、観測時刻が大きく離れた画像では手動補正の残差が大きくなります。必要なら日付・時刻ごとに `offset_normalized` を記録してください。
+
+**Q. `enabled: true` にしても向き調整ダイアログが出ません。**
+A. ダイアログには2観測所以上の有効な画像が必要です。1枚だけの日、または基準以外に編集できる観測所がない日は表示されません。その場合はログに理由が残り、YAML の向きで解析を続けます。
+
 **Q. `comparison.yaml` にメモを書いたら動かなくなりますか。**
 A. 動作に影響しません。追加項目は無視され、警告ログに項目名が表示されるだけです（§5-5）。
 
@@ -670,13 +761,13 @@ A. `*_px` は +Y が下向きの画素座標です。共通座標の `*_common` 
 
 ## 15. 注意事項
 
-- パラメータの単位を取り違えないよう、§3 の単位一覧を確認してください。特に画素と共通座標、+Y の向き、`north_angle_deg` の角度基準に注意してください。
+- パラメータの単位を取り違えないよう、§3 の単位一覧を確認してください。特に画素と共通座標、+Y の向き、`north_angle_deg` の角度基準、`offset_normalized` の太陽半径単位に注意してください。
 - 北方向ベクトルまたは角度の入力誤差は、マスク位置と黒点座標の両方に影響します。`north_angle_deg` は0°が右、90°が上で、反時計回りに増加します。
-- `flip_x` が誤っていると、黒点位置が左右反対になります。新しい観測所の設定後は、既知の黒点が観測所間で一致するか確認してください（§3-4）。
+- `flip_x` が誤っていると、黒点位置が左右反対になります。新しい観測所の設定後は、既知の黒点が観測所間で一致するか確認してください（§3-4）。全体が一方向へずれる場合は `offset_normalized` を確認してください。
 - MIN2 の太陽中心・半径が不正確な画像では、共通座標も不正確になります。角半径の警告や出力画像を確認してください。
 - ピクセル分解能はユーザー入力値です。誤りは角度スケールの確認や将来の物理単位換算に影響します。
-- 画像ごとの観測時刻は保存せず、太陽自転・差動回転の補正は行いません。観測時刻が大きく離れた画像どうしの対応付けは参考値としてください。
-- 固定観測所の向きを変更するときは、`sources.yaml` を更新してください。過去の実行ログには、その実行で実際に使われた向きが残ります。
+- 画像ごとの観測時刻は保存せず、太陽自転・差動回転の自動補正は行いません。`offset_normalized` は手動の平行移動補正であり、回転方向の自転成分は補正できません。観測時刻が大きく離れた画像どうしの対応付けは参考値としてください。
+- 固定観測所の向きを恒久的に変更するときは、`sources.yaml` を更新してください。一時的な補正は向き調整ダイアログの `orientation_overrides.yaml`（§3-5）を使えます。過去の実行ログには、その実行で実際に使われた向きが残ります。
 - 同じ日付で再実行すると、マスクテンプレート `mask_templates/YYYY-MM-DD_<source_id>.json` が上書きされる場合があります。残したいテンプレートは別名でコピーしておいてください。
 
 ---
@@ -693,6 +784,7 @@ A. `*_px` は +Y が下向きの画素座標です。共通座標の `*_common` 
 | 対応付け許容距離 | `src/config.yaml` の `Comparison.matching.tolerance_normalized` で変更可能。既定値は 0.025（太陽半径比。秒角ではない） |
 | 太陽角半径の警告範囲 | `Comparison.angular_radius_warning_arcsec.min/max` で変更可能。既定値は 900～1000 秒角 |
 | 比較 CSV の指標 | 画像座標と共通座標の重心・外接矩形・面積。面積はpixel単位 |
+| 向きの手動調整 | `Comparison.orientation_editor.enabled` で有効化。基準観測所との重ね合わせで回転角・`flip_x`・`offset_normalized`（平行移動）を調整し、`orientation_overrides.yaml` に保存。黒点パターンからの自動推定は未対応 |
 | `comparison.yaml` の追加項目 | 許容し、無視する（警告ログのみ）。`sources.yaml` は従来どおり未対応キーをエラーとする |
 
 未対応の後続課題は、北方向の自動推定、heliographic座標、太陽自転・差動回転補正、異方ピクセル、複数日付の一括実行（`--compare-all`）です。自動対応付けは重心距離による初期対応で、物理的な黒点追跡や時刻差補正ではありません。

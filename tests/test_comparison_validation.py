@@ -476,5 +476,211 @@ class ComparisonValidationTests(unittest.TestCase):
         self.assertIsNone(plan.samples[0].error)
         self.assertEqual(plan.samples[0].image_path, nested_image)
 
+    def test_orientation_overrides_take_precedence_over_yaml(self) -> None:
+        self._write_comparison(
+            {
+                "samples": [
+                    {
+                        "source_id": "source_01",
+                        "image": "source_01.tif",
+                        "pixel_scale_arcsec_per_pixel": 0.6,
+                    }
+                ]
+            }
+        )
+        (self.date_folder / comparison.ORIENTATION_OVERRIDES_FILENAME).write_text(
+            yaml.safe_dump(
+                {
+                    "schema_version": 1,
+                    "coordinate_system": "solar_disk_normalized",
+                    "date": "2026-11-02",
+                    "overrides": {
+                        "source_01": {
+                            "north_angle_deg": 180.0,
+                            "flip_x": True,
+                            "offset_normalized": {"x": 0.125, "y": -0.25},
+                        },
+                    },
+                },
+                allow_unicode=True,
+            ),
+            encoding="utf-8",
+        )
+
+        with patch.object(
+            comparison.utils,
+            "loadImage",
+            side_effect=self._load_valid_image,
+        ):
+            plan = comparison.prepare_comparison(self.date_folder)
+
+        sample = plan.samples[0]
+        self.assertIsNone(sample.error)
+        assert sample.orientation is not None
+        self.assertAlmostEqual(sample.orientation.north_angle_deg, 180.0)
+        self.assertTrue(sample.orientation.flip_x)
+        self.assertAlmostEqual(sample.orientation.offset_x, 0.125)
+        self.assertAlmostEqual(sample.orientation.offset_y, -0.25)
+        self.assertAlmostEqual(plan.base_orientations["source_01"].north_angle_deg, 90.0)
+        self.assertEqual(
+            plan.orientation_overrides_path.name,
+            comparison.ORIENTATION_OVERRIDES_FILENAME,
+        )
+
+    def test_orientation_overrides_reject_unregistered_source(self) -> None:
+        self._write_comparison(
+            {
+                "samples": [
+                    {
+                        "source_id": "source_01",
+                        "image": "source_01.tif",
+                        "pixel_scale_arcsec_per_pixel": 0.6,
+                    }
+                ]
+            }
+        )
+        (self.date_folder / comparison.ORIENTATION_OVERRIDES_FILENAME).write_text(
+            yaml.safe_dump(
+                {
+                    "overrides": {
+                        "source_99": {"north_angle_deg": 0.0, "flip_x": False},
+                    },
+                },
+                allow_unicode=True,
+            ),
+            encoding="utf-8",
+        )
+
+        with self.assertRaisesRegex(comparison.ComparisonInputError, "未登録の source_id"):
+            comparison.prepare_comparison(self.date_folder)
+
+    def test_orientation_overrides_round_trip(self) -> None:
+        path = self.date_folder / comparison.ORIENTATION_OVERRIDES_FILENAME
+        overrides = {
+            "source_01": comparison.Orientation(
+                (-1.0, 0.0),
+                flip_x=True,
+                offset=(0.2, -0.35),
+            ),
+        }
+        comparison._write_orientation_overrides(path, "2026-11-02", overrides)
+        loaded = comparison._load_orientation_overrides(
+            path,
+            {"source_01", "source_02"},
+        )
+        self.assertTrue(
+            comparison._orientations_equivalent(loaded["source_01"], overrides["source_01"])
+        )
+        self.assertTrue(loaded["source_01"].flip_x)
+        self.assertAlmostEqual(loaded["source_01"].offset_x, 0.2)
+        self.assertAlmostEqual(loaded["source_01"].offset_y, -0.35)
+
+        comparison._write_orientation_overrides(path, "2026-11-02", {})
+        self.assertFalse(path.exists())
+
+    def test_fixed_source_accepts_per_sample_offset(self) -> None:
+        self._write_comparison(
+            {
+                "samples": [
+                    {
+                        "source_id": "source_01",
+                        "image": "source_01.tif",
+                        "pixel_scale_arcsec_per_pixel": 0.6,
+                        "offset_normalized": {"x": 0.1, "y": -0.05},
+                    }
+                ]
+            }
+        )
+        with patch.object(
+            comparison.utils,
+            "loadImage",
+            side_effect=self._load_valid_image,
+        ):
+            plan = comparison.prepare_comparison(self.date_folder)
+
+        sample = plan.samples[0]
+        self.assertIsNone(sample.error)
+        assert sample.orientation is not None
+        self.assertAlmostEqual(sample.orientation.north_angle_deg, 90.0)
+        self.assertAlmostEqual(sample.orientation.offset_x, 0.1)
+        self.assertAlmostEqual(sample.orientation.offset_y, -0.05)
+        self.assertAlmostEqual(plan.base_orientations["source_01"].offset_x, 0.1)
+
+    def test_per_sample_offset_normalized_is_parsed(self) -> None:
+        self._write_comparison(
+            {
+                "samples": [
+                    {
+                        "source_id": "source_04",
+                        "image": "source_04.tif",
+                        "pixel_scale_arcsec_per_pixel": 0.6,
+                        "north_angle_deg": 90.0,
+                        "flip_x": False,
+                        "offset_normalized": {"x": -0.05, "y": 0.125},
+                    }
+                ]
+            }
+        )
+        with patch.object(
+            comparison.utils,
+            "loadImage",
+            side_effect=self._load_valid_image,
+        ):
+            plan = comparison.prepare_comparison(self.date_folder)
+
+        sample = plan.samples[0]
+        self.assertIsNone(sample.error)
+        assert sample.orientation is not None
+        self.assertAlmostEqual(sample.orientation.offset_x, -0.05)
+        self.assertAlmostEqual(sample.orientation.offset_y, 0.125)
+        restored = comparison.SolarTransform(
+            comparison.SolarGeometry((64.0, 64.0), 40.0),
+            sample.orientation,
+        ).normalized_to_pixel(0.0, 0.0)
+        self.assertAlmostEqual(restored[0], 64.0 + 0.05 * 40.0)
+        self.assertAlmostEqual(restored[1], 64.0 + 0.125 * 40.0)
+
+    def test_offset_normalized_outside_unit_range_is_rejected(self) -> None:
+        self._write_comparison(
+            {
+                "samples": [
+                    {
+                        "source_id": "source_04",
+                        "image": "source_04.tif",
+                        "pixel_scale_arcsec_per_pixel": 0.6,
+                        "north_angle_deg": 90.0,
+                        "flip_x": False,
+                        "offset_normalized": {"x": 1.5, "y": 0.0},
+                    }
+                ]
+            }
+        )
+        with patch.object(
+            comparison.utils,
+            "loadImage",
+            side_effect=self._load_valid_image,
+        ):
+            plan = comparison.prepare_comparison(self.date_folder)
+
+        sample = plan.samples[0]
+        self.assertIsNotNone(sample.error)
+        assert sample.error is not None
+        self.assertIn("offset_normalized", sample.error)
+
+    def test_orientation_editor_settings_default_to_disabled(self) -> None:
+        settings = comparison._load_orientation_editor_settings({})
+        self.assertFalse(settings["enabled"])
+        self.assertIsNone(settings["reference_source_id"])
+        self.assertEqual(
+            settings["preview_size"],
+            comparison.DEFAULT_ORIENTATION_PREVIEW_SIZE,
+        )
+
+    def test_orientation_editor_settings_reject_bad_preview_size(self) -> None:
+        with self.assertRaisesRegex(ValueError, "preview_size"):
+            comparison._load_orientation_editor_settings(
+                {"Comparison": {"orientation_editor": {"preview_size": True}}}
+            )
+
 if __name__ == "__main__":
     unittest.main()

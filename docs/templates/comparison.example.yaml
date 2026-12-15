@@ -16,3 +16,4 @@ samples:
     pixel_scale_arcsec_per_pixel: 0.80  # 秒角/画素
     north_angle_deg: 90.0  # 度。0°=+X（右）、反時計回りが正。位置角ではない
     flip_x: false  # 左右反転の有無（真偽値）
+    # offset_normalized: {x: 0.0, y: 0.0}  # 任意。自転などの位置ズレを手動補正（太陽半径=1）

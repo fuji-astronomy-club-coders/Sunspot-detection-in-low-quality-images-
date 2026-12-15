@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -232,3 +233,46 @@ class SolarTransform:
                 "unit": "solar_radius_fraction",
             },
         }
+
+
+def normalized_to_heliographic(
+    x: float,
+    y: float,
+    b0_deg: float = 0.0,
+) -> tuple[float, float] | None:
+    """Convert normalized solar-disk coordinates to heliographic latitude/longitude.
+
+    Parameters
+    ----------
+    x, y:
+        Normalized Cartesian coordinates where solar radius is 1.
+        +X is solar west (right in the common view) and +Y is solar north.
+    b0_deg:
+        Solar B0 angle in degrees.
+
+    Returns
+    -------
+    tuple[float, float] | None
+        ``(latitude_deg, longitude_deg)`` in Stonyhurst coordinates, or
+        ``None`` when the point is outside the visible solar disk.
+    """
+    radius_squared = x * x + y * y
+    if not np.isfinite(radius_squared):
+        return None
+    if radius_squared > 1.0:
+        if radius_squared <= 1.000001:
+            # Keep points on/just outside the limb numerically stable.
+            scale = 1.0 / math.sqrt(radius_squared)
+            x *= scale
+            y *= scale
+            radius_squared = 1.0
+        else:
+            return None
+
+    z = math.sqrt(max(0.0, 1.0 - radius_squared))
+    b0 = math.radians(b0_deg)
+    sin_latitude = y * math.cos(b0) + z * math.sin(b0)
+    sin_latitude = max(-1.0, min(1.0, sin_latitude))
+    latitude = math.degrees(math.asin(sin_latitude))
+    longitude = math.degrees(math.atan2(x, z * math.cos(b0) - y * math.sin(b0)))
+    return latitude, longitude

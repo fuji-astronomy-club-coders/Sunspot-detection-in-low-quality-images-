@@ -108,6 +108,8 @@ Comparison:
   angular_radius_warning_arcsec:
     min: 900.0
     max: 1000.0
+  heliographic:
+    b0_deg: 7.16  # 太陽B0角[deg]。共通座標(x,y,r=1)をStonyhurst緯度経度へ変換するときに使用
   # 実行時に北方向と平行移動を手動調整するダイアログ。
   # 有効にすると、解析前に基準観測所との重ね合わせを見ながら
   # 回転角・flip_x・offset_normalized を調整できます。結果は日付フォルダーの

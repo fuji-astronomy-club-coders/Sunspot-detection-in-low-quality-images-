@@ -4,7 +4,12 @@ import unittest
 
 import numpy as np
 
-from src.package.solar_coordinates import Orientation, SolarGeometry, SolarTransform
+from src.package.solar_coordinates import (
+    Orientation,
+    SolarGeometry,
+    SolarTransform,
+    normalized_to_heliographic,
+)
 
 
 class SolarTransformTests(unittest.TestCase):
@@ -107,6 +112,30 @@ class SolarTransformTests(unittest.TestCase):
         north_x, north_y = warp(100.0, 50.0)
         self.assertAlmostEqual(north_x, 50.0)
         self.assertAlmostEqual(north_y, 9.6)
+
+
+
+class NormalizedToHeliographicTests(unittest.TestCase):
+    def test_center_with_zero_b0(self) -> None:
+        result = normalized_to_heliographic(0.0, 0.0, b0_deg=0.0)
+        self.assertIsNotNone(result)
+        lat, lon = result
+        self.assertAlmostEqual(lat, 0.0, places=6)
+        self.assertAlmostEqual(lon, 0.0, places=6)
+
+    def test_west_and_north_are_positive(self) -> None:
+        lat, lon = normalized_to_heliographic(0.5, 0.2, b0_deg=0.0)
+        self.assertGreater(lon, 0.0)
+        self.assertGreater(lat, 0.0)
+
+    def test_outside_disk_returns_none(self) -> None:
+        self.assertIsNone(normalized_to_heliographic(1.2, 0.0, b0_deg=0.0))
+
+    def test_b0_shifts_latitude(self) -> None:
+        lat0, _ = normalized_to_heliographic(0.0, 0.0, b0_deg=0.0)
+        lat7, _ = normalized_to_heliographic(0.0, 0.0, b0_deg=7.16)
+        self.assertAlmostEqual(lat0, 0.0, places=6)
+        self.assertAlmostEqual(lat7, 7.16, places=2)
 
 
 if __name__ == "__main__":

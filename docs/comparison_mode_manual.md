@@ -78,7 +78,7 @@
    ```
 
 6. マスク選択画面が出たら、除外したい領域をドラッグして確定する（§8）。
-7. 出力先のセッションフォルダーで `comparison_summary.json`、`comparison_summary_*.png`、`common_coordinates/` のCSVを確認する（§9）。
+7. 出力先のセッションフォルダーで `comparison_summary.json`、`comparison_summary_*.png`、`comparison_summary_matched.png`、`common_coordinates/` のCSVを確認する（§9）。
 
 準備後のフォルダー構成の例:
 
@@ -531,6 +531,7 @@ results/session_YYYYMMDD_HHMMSS_xxxxxx/
 ├─ comparison_summary_limb_corrected.png
 ├─ comparison_summary_emphasized.png
 ├─ comparison_summary_binary.png
+├─ comparison_summary_matched.png     # 共通黒点IDをプロットした比較画像
 ├─ source_01/                         # 解析画像・観測所ごとのサマリー
 ├─ source_02/
 ├─ image_coordinates/
@@ -552,6 +553,7 @@ results/session_YYYYMMDD_HHMMSS_xxxxxx/
 |---|---|
 | `comparison_summary.json` | その日の実行結果の総括。各観測所の状態・太陽中心/半径・方向・検出数・マスク・対応付け結果 |
 | `comparison_summary_*.png` | 観測所間の見た目の比較（向きの確認、マスク位置の確認） |
+| `comparison_summary_matched.png` | ????ID?`CSxxxx`??????????????????????????????????+ID=????????=??? |
 | `common_coordinates/comparison_sunspot_statistics.csv` | 観測所をまたいだ黒点位置の比較（共通座標・共通ID付き） |
 | `image_coordinates/…/*.csv` | 各画像の画素座標での黒点位置（元画像との突き合わせ用） |
 | `*_exclusion_list.csv` | マスク・Rmask などで除外した黒点とその理由 |

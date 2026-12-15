@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import copy
 import csv
+import io
 import json
 import logging
 import math
@@ -31,7 +33,12 @@ from src.package.qt_orientation import (
 )
 from src.package.qt_preview import show_comparison_final_previews
 from src.package.run_logger import RunLogger
-from src.package.solar_coordinates import Orientation, SolarGeometry, SolarTransform
+from src.package.solar_coordinates import (
+    Orientation,
+    SolarGeometry,
+    SolarTransform,
+    normalized_to_heliographic,
+)
 
 LOGGER = logging.getLogger("sunspot.comparison")
 IMAGE_SUFFIXES = {".tif", ".tiff", ".fits", ".fit", ".fts"}
@@ -123,8 +130,15 @@ def _load_comparison_settings(config: dict[str, Any]) -> dict[str, float]:
         raise ValueError("Comparison は YAML mapping にしてください。")
     matching = section.get("matching", {}) or {}
     angular = section.get("angular_radius_warning_arcsec", {}) or {}
-    if not isinstance(matching, dict) or not isinstance(angular, dict):
-        raise ValueError("Comparison.matching と angular_radius_warning_arcsec は mapping にしてください。")
+    heliographic = section.get("heliographic", {}) or {}
+    if (
+        not isinstance(matching, dict)
+        or not isinstance(angular, dict)
+        or not isinstance(heliographic, dict)
+    ):
+        raise ValueError(
+            "Comparison.matching / angular_radius_warning_arcsec / heliographic は mapping にしてください。"
+        )
 
     raw_values = {
         "matching_tolerance_normalized": matching.get(
@@ -136,6 +150,7 @@ def _load_comparison_settings(config: dict[str, Any]) -> dict[str, float]:
         "angular_radius_warning_max_arcsec": angular.get(
             "max", ANGULAR_RADIUS_WARNING_MAX_ARCSEC
         ),
+        "heliographic_b0_deg": heliographic.get("b0_deg", 0.0),
     }
     values: dict[str, float] = {}
     for name, raw_value in raw_values.items():
@@ -157,6 +172,8 @@ def _load_comparison_settings(config: dict[str, Any]) -> dict[str, float]:
         < values["angular_radius_warning_min_arcsec"]
     ):
         raise ValueError("角半径警告範囲の min / max を確認してください。")
+    if not -90.0 <= values["heliographic_b0_deg"] <= 90.0:
+        raise ValueError("Comparison.heliographic.b0_deg は -90～90 の範囲で指定してください。")
     return values
 
 
@@ -815,6 +832,8 @@ def _write_common_coordinate_csv(
     image_coordinate_path: Path,
     common_coordinate_path: Path,
     transform: SolarTransform,
+    *,
+    b0_deg: float = 0.0,
 ) -> None:
     """Convert centroid and bounding-box columns into normalized Cartesian coordinates."""
     fieldnames, rows = _read_csv(image_coordinate_path)
@@ -833,6 +852,8 @@ def _write_common_coordinate_csv(
         "bbox_y_common",
         "bbox_width_common",
         "bbox_height_common",
+        "centroid_latitude_deg",
+        "centroid_longitude_deg",
     ]
     output_fields = [name for name in fieldnames if name not in pixel_columns]
     output_fields.extend(name for name in common_columns if name not in output_fields)
@@ -863,6 +884,14 @@ def _write_common_coordinate_csv(
             row["bbox_y_common"] = f"{minimum_y:.6f}"
             row["bbox_width_common"] = f"{maximum_x - minimum_x:.6f}"
             row["bbox_height_common"] = f"{maximum_y - minimum_y:.6f}"
+            heliographic = normalized_to_heliographic(common_x, common_y, b0_deg=b0_deg)
+            if heliographic is None:
+                row["centroid_latitude_deg"] = ""
+                row["centroid_longitude_deg"] = ""
+            else:
+                latitude_deg, longitude_deg = heliographic
+                row["centroid_latitude_deg"] = f"{latitude_deg:.6f}"
+                row["centroid_longitude_deg"] = f"{longitude_deg:.6f}"
         except (KeyError, TypeError, ValueError):
             for column in common_columns:
                 row[column] = ""
@@ -873,6 +902,8 @@ def _write_common_coordinate_csv(
 def _write_coordinate_outputs(
     session_dir: Path,
     sources: list[dict[str, Any]],
+    *,
+    b0_deg: float = 0.0,
 ) -> None:
     """Move pixel CSVs into their coordinate folder and create common-coordinate copies."""
     for source in sources:
@@ -885,7 +916,12 @@ def _write_coordinate_outputs(
             common_path = session_dir / "common_coordinates" / source_id / file_name
             image_path.parent.mkdir(parents=True, exist_ok=True)
             original_path.replace(image_path)
-            _write_common_coordinate_csv(image_path, common_path, transform)
+            _write_common_coordinate_csv(
+                image_path,
+                common_path,
+                transform,
+                b0_deg=b0_deg,
+            )
 
 
 def _auto_match_common_spots(
@@ -1261,51 +1297,35 @@ def _load_matched_detections(
     return detections_by_source
 
 
-def _draw_matched_detections(
-    image: Image.Image,
+def _build_matched_overlays(
     detections: list[dict[str, Any]],
     *,
+    width: int,
+    height: int,
     output_size: int,
     radius_fraction: float,
-    font: ImageFont.ImageFont,
-) -> None:
-    """Draw matched common IDs and unmatched detections on one common-view tile."""
-    draw = ImageDraw.Draw(image)
+    measure_text: Any,
+) -> list[dict[str, Any]]:
+    """Compute marker/label overlay primitives for one common-view tile."""
     center = (output_size - 1) / 2.0
     radius = output_size * radius_fraction
-    scale = image.width / float(output_size)
+    scale = width / float(output_size)
     occupied: list[tuple[float, float, float, float]] = []
-    placements: list[tuple[str, float, float, float, float]] = []
+    overlays: list[dict[str, Any]] = []
+    matched_placements: list[dict[str, Any]] = []
 
     for detection in detections:
         pixel_x = (center + radius * float(detection["x"])) * scale
         pixel_y = (center - radius * float(detection["y"])) * scale
-        if not (0.0 <= pixel_x < image.width and 0.0 <= pixel_y < image.height):
+        if not (0.0 <= pixel_x < width and 0.0 <= pixel_y < height):
             continue
         if not detection["matched"]:
-            marker_radius = 2
-            draw.ellipse(
-                (
-                    pixel_x - marker_radius,
-                    pixel_y - marker_radius,
-                    pixel_x + marker_radius,
-                    pixel_y + marker_radius,
-                ),
-                fill=(150, 150, 150),
+            overlays.append(
+                {"kind": "unmatched", "x": pixel_x, "y": pixel_y, "r": 1.5}
             )
             continue
 
-        marker_radius = 5
-        draw.ellipse(
-            (
-                pixel_x - marker_radius,
-                pixel_y - marker_radius,
-                pixel_x + marker_radius,
-                pixel_y + marker_radius,
-            ),
-            outline=(255, 225, 0),
-            width=2,
-        )
+        marker_radius = 4.0
         occupied.append(
             (
                 pixel_x - marker_radius - 1,
@@ -1315,12 +1335,10 @@ def _draw_matched_detections(
             )
         )
         label = str(detection["common_id"])
-        text_box = draw.textbbox((0, 0), label, font=font, stroke_width=1)
-        text_width = text_box[2] - text_box[0]
-        text_height = text_box[3] - text_box[1]
+        text_width, text_height = measure_text(label)
         text_x, text_y = _place_label(
-            image.width,
-            image.height,
+            width,
+            height,
             pixel_x,
             pixel_y,
             text_width,
@@ -1334,35 +1352,98 @@ def _draw_matched_detections(
             text_y + text_height + 1,
         )
         occupied.append(rect)
-        placements.append((label, text_x, text_y, pixel_x, pixel_y))
+        matched_placements.append(
+            {
+                "kind": "matched",
+                "x": pixel_x,
+                "y": pixel_y,
+                "r": marker_radius,
+                "label": label,
+                "label_x": text_x,
+                "label_y": text_y,
+                "text_width": text_width,
+                "text_height": text_height,
+            }
+        )
 
-    for label, text_x, text_y, marker_x, marker_y in placements:
-        text_box = draw.textbbox((0, 0), label, font=font, stroke_width=1)
-        text_width = text_box[2] - text_box[0]
-        left = text_x
-        top = text_y
-        right = text_x + text_width
-        bottom = top + (text_box[3] - text_box[1])
+    for placement in matched_placements:
+        marker_x = float(placement["x"])
+        marker_y = float(placement["y"])
+        left = float(placement["label_x"])
+        top = float(placement["label_y"])
+        right = left + float(placement["text_width"])
+        bottom = top + float(placement["text_height"])
         target_x = min(max(marker_x, left), right)
         target_y = min(max(marker_y, top), bottom)
         distance = ((target_x - marker_x) ** 2 + (target_y - marker_y) ** 2) ** 0.5
+        leader = None
         if distance > 10:
-            # Draw a leader only when the label was pushed away from its marker.
-            start_x = marker_x + (target_x - marker_x) * (6.0 / distance)
-            start_y = marker_y + (target_y - marker_y) * (6.0 / distance)
-            draw.line(
-                (start_x, start_y, target_x, target_y),
-                fill=(190, 170, 30),
-                width=1,
-            )
+            start_x = marker_x + (target_x - marker_x) * (5.0 / distance)
+            start_y = marker_y + (target_y - marker_y) * (5.0 / distance)
+            leader = (start_x, start_y, target_x, target_y)
+        placement["leader"] = leader
+        overlays.append(placement)
+    return overlays
+
+
+def _draw_overlays_on_image(
+    image: Image.Image,
+    overlays: list[dict[str, Any]],
+    *,
+    font: ImageFont.ImageFont,
+) -> None:
+    draw = ImageDraw.Draw(image)
+    for item in overlays:
+        if item["kind"] == "unmatched":
+            r = float(item["r"])
+            x = float(item["x"])
+            y = float(item["y"])
+            draw.ellipse((x - r, y - r, x + r, y + r), outline=(170, 170, 170), width=1)
+            continue
+
+        x = float(item["x"])
+        y = float(item["y"])
+        r = float(item["r"])
+        draw.ellipse((x - r, y - r, x + r, y + r), outline=(255, 220, 80), width=1)
+        leader = item.get("leader")
+        if leader is not None:
+            draw.line(leader, fill=(210, 190, 60), width=1)
+        label = str(item["label"])
+        box = draw.textbbox((0, 0), label, font=font, stroke_width=1)
         draw.text(
-            (text_x - text_box[0], text_y - text_box[1]),
+            (float(item["label_x"]) - box[0], float(item["label_y"]) - box[1]),
             label,
             font=font,
-            fill=(255, 235, 80),
+            fill=(255, 235, 120),
             stroke_width=1,
             stroke_fill=(0, 0, 0),
         )
+
+
+def _draw_matched_detections(
+    image: Image.Image,
+    detections: list[dict[str, Any]],
+    *,
+    output_size: int,
+    radius_fraction: float,
+    font: ImageFont.ImageFont,
+) -> None:
+    """Draw matched common IDs and unmatched detections on one common-view tile."""
+    draw = ImageDraw.Draw(image)
+
+    def measure_text(label: str) -> tuple[int, int]:
+        box = draw.textbbox((0, 0), label, font=font, stroke_width=1)
+        return box[2] - box[0], box[3] - box[1]
+
+    overlays = _build_matched_overlays(
+        detections,
+        width=image.width,
+        height=image.height,
+        output_size=output_size,
+        radius_fraction=radius_fraction,
+        measure_text=measure_text,
+    )
+    _draw_overlays_on_image(image, overlays, font=font)
 
 
 def _place_label(
@@ -1417,6 +1498,72 @@ def _rectangle_overlap(
     return (right - left) * (bottom - top)
 
 
+def _save_matched_tile_image(image: Image.Image, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    image.save(path)
+
+
+def _svg_escape(text: str) -> str:
+    return (
+        text.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+    )
+
+
+def _save_matched_tile_svg(
+    image: Image.Image,
+    path: Path,
+    *,
+    title: str,
+    overlays: list[dict[str, Any]],
+) -> None:
+    """Save one matched tile as SVG with an embedded raster background and vector overlays."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+    width, height = image.size
+    parts = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"',
+        f'     width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
+        f"  <title>{_svg_escape(title)}</title>",
+        f'  <image x="0" y="0" width="{width}" height="{height}" href="data:image/png;base64,{encoded}" />',
+        '  <g id="matched-overlays" fill="none" stroke-linecap="round" stroke-linejoin="round">',
+    ]
+    for item in overlays:
+        if item["kind"] == "unmatched":
+            parts.append(
+                f'    <circle cx="{item["x"]:.2f}" cy="{item["y"]:.2f}" r="{item["r"]:.2f}" '
+                'fill="none" stroke="#A8A8A8" stroke-width="0.8" />'
+            )
+            continue
+        parts.append(
+            f'    <circle cx="{item["x"]:.2f}" cy="{item["y"]:.2f}" r="{item["r"]:.2f}" '
+            'fill="none" stroke="#FFDC50" stroke-width="0.9" />'
+        )
+        leader = item.get("leader")
+        if leader is not None:
+            x1, y1, x2, y2 = leader
+            parts.append(
+                f'    <line x1="{x1:.2f}" y1="{y1:.2f}" x2="{x2:.2f}" y2="{y2:.2f}" '
+                'stroke="#D2BE3C" stroke-width="0.8" />'
+            )
+        label = _svg_escape(str(item["label"]))
+        x = float(item["label_x"])
+        y = float(item["label_y"]) + float(item["text_height"]) * 0.85
+        parts.append(
+            f'    <text x="{x:.2f}" y="{y:.2f}" font-size="10" font-family="monospace" '
+            'fill="#FFEB78" stroke="#000000" stroke-width="0.6" paint-order="stroke fill">'
+            f"{label}</text>"
+        )
+    parts.append("  </g>")
+    parts.append("</svg>")
+    path.write_text("\n".join(parts) + "\n", encoding="utf-8")
+
+
 def _save_comparison_matched_summary(
     session_dir: Path,
     sources: list[dict[str, Any]],
@@ -1451,6 +1598,8 @@ def _save_comparison_matched_summary(
         fill=(175, 175, 175),
         font=font,
     )
+    tiles_dir = session_dir / "comparison_summary_matched_tiles"
+    tiles_dir.mkdir(parents=True, exist_ok=True)
 
     for index in range(4):
         left = index * tile_size
@@ -1492,17 +1641,52 @@ def _save_comparison_matched_summary(
             binary=False,
             output_size=image_size,
         )
-        tile_image = Image.fromarray(display).convert("RGB")
-        tile_image.thumbnail((tile_size - 24, tile_size - 24))
+        base_full = Image.fromarray(display).convert("RGB")
         detections = detections_by_source.get(source_id, [])
         matched_count = sum(1 for item in detections if item["matched"])
-        _draw_matched_detections(
-            tile_image,
+
+        tile_label = (
+            f"{source_id}  |  {source.get('source_name', '')}  |  "
+            f"{len(detections)} spots  |  matched {matched_count}"
+        )
+
+        # SVG: full-resolution raster background + vector overlays.
+        measure_full = ImageDraw.Draw(base_full)
+        def _measure_full(label: str, _draw: ImageDraw.ImageDraw = measure_full) -> tuple[int, int]:
+            box = _draw.textbbox((0, 0), label, font=font, stroke_width=1)
+            return box[2] - box[0], box[3] - box[1]
+        overlays_full = _build_matched_overlays(
             detections,
+            width=base_full.width,
+            height=base_full.height,
             output_size=image_size,
             radius_fraction=radius_fraction,
-            font=font,
+            measure_text=_measure_full,
         )
+        _save_matched_tile_svg(
+            base_full,
+            tiles_dir / f"{source_id}.svg",
+            title=tile_label,
+            overlays=overlays_full,
+        )
+
+        # PNG/sheet: draw overlays at thumbnail size so thin lines remain visible.
+        tile_image = base_full.copy()
+        tile_image.thumbnail((tile_size - 24, tile_size - 24))
+        measure_tile = ImageDraw.Draw(tile_image)
+        def _measure_tile(label: str, _draw: ImageDraw.ImageDraw = measure_tile) -> tuple[int, int]:
+            box = _draw.textbbox((0, 0), label, font=font, stroke_width=1)
+            return box[2] - box[0], box[3] - box[1]
+        overlays_tile = _build_matched_overlays(
+            detections,
+            width=tile_image.width,
+            height=tile_image.height,
+            output_size=image_size,
+            radius_fraction=radius_fraction,
+            measure_text=_measure_tile,
+        )
+        _draw_overlays_on_image(tile_image, overlays_tile, font=font)
+        _save_matched_tile_image(tile_image, tiles_dir / f"{source_id}.png")
         draw.text(
             (left + 12, 72),
             f"{source_id}  |  {len(detections)} spots  |  matched {matched_count}",
@@ -1677,6 +1861,7 @@ def run_comparison(
     matching_tolerance = comparison_settings["matching_tolerance_normalized"]
     angular_min = comparison_settings["angular_radius_warning_min_arcsec"]
     angular_max = comparison_settings["angular_radius_warning_max_arcsec"]
+    b0_deg = comparison_settings["heliographic_b0_deg"]
     editor_settings = _load_orientation_editor_settings(base_config)
     active_overrides = dict(plan.orientation_overrides)
     effective_orientations = {
@@ -2020,7 +2205,11 @@ def run_comparison(
             plan.sources,
             slot_notes,
         )
-        _write_coordinate_outputs(run_logger.session_dir, successful_sources)
+        _write_coordinate_outputs(
+            run_logger.session_dir,
+            successful_sources,
+            b0_deg=b0_deg,
+        )
         matching_summary = _auto_match_common_spots(
             run_logger.session_dir,
             successful_sources,
@@ -2081,6 +2270,12 @@ def run_comparison(
                 "min": angular_min,
                 "max": angular_max,
                 "unit": "arcsec",
+            },
+            "heliographic": {
+                "b0_deg": b0_deg,
+                "longitude_convention": "stonyhurst",
+                "latitude_unit": "deg",
+                "longitude_unit": "deg",
             },
             "orientation_editor": {
                 "enabled": bool(editor_settings["enabled"]),
